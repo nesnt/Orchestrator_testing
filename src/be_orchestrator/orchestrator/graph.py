@@ -1,0 +1,525 @@
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+from uuid import uuid4
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+
+from be_orchestrator.agents.llm import (
+    extract_text_content,
+    get_chat_model,
+    get_structured_chat_model,
+)
+from be_orchestrator.agents.specialists import (
+    run_akuntan_agent,
+    run_analis_agent,
+    run_balas_chat_agent,
+    run_copywriter_agent,
+    run_gudang_agent,
+    run_kasir_agent,
+    run_promo_agent,
+)
+from be_orchestrator.db.supabase_client import BusinessRepository
+from be_orchestrator.orchestrator.state import OrchestratorState
+from be_orchestrator.schemas import AgentStepResult, Event3D, ExecutionPlan, OrchestrateResponse
+from be_orchestrator.ws.event_bus import event_bus
+
+SPECIALIST_NODES = (
+    "kasir_agent",
+    "akuntan_agent",
+    "gudang_agent",
+    "analis_agent",
+    "promo_agent",
+    "copywriter_agent",
+    "balas_chat_agent",
+)
+
+
+def _get_repo(config: RunnableConfig) -> BusinessRepository:
+    configurable = config.get("configurable") or {}
+    repo = configurable.get("repo")
+    if repo is None:
+        raise RuntimeError("BusinessRepository tidak ditemukan pada RunnableConfig.")
+    return repo
+
+
+def _build_shared_context(step_results: list[dict[str, Any]]) -> str:
+    if not step_results:
+        return "(Ini adalah langkah pertama)"
+    chunks = []
+    for r in step_results:
+        chunks.append(
+            f"[Langkah {r['step_number']} - {r['agent_name']} ({r['agent_code']})]:\n"
+            f"Ringkasan: {r['summary']}\nData: {str(r.get('data', {}))[:1500]}"
+        )
+    return "\n\n".join(chunks)
+
+
+# ============================================================================
+# NODE 1: MANAGER / PLANNER (Pintu Masuk Utama)
+# ============================================================================
+async def manager_planner_node(
+    state: OrchestratorState, config: RunnableConfig
+) -> dict[str, Any]:
+    repo = _get_repo(config)
+    active_agents = state["active_agents"]
+    has_image = bool(state.get("receipt_image_b64"))
+
+    if not active_agents:
+        return {
+            "goal_summary": "Tidak ada agent aktif",
+            "direct_reply": (
+                "Saat ini belum ada AI Agent yang diaktifkan untuk bisnis ini. "
+                "Silakan aktifkan minimal satu agent di katalog terlebih dahulu."
+            ),
+            "plan_steps": [],
+            "current_step_idx": 0,
+        }
+
+    catalog_desc = "\n".join(
+        f"- `{code}` ({meta['name']} | Ruangan 3D: {meta['room_node']}): {meta['description']}"
+        for code, meta in active_agents.items()
+    )
+
+    planner_llm = get_structured_chat_model(ExecutionPlan, temperature=0.1)
+    system_prompt = (
+        "Kamu adalah **Manager Orchestrator** untuk ekosistem kerja AI Agent UMKM.\n"
+        "Tugasmu adalah memecah perintah pemilik bisnis menjadi urutan kerja (1 s/d 5 langkah) "
+        "dan mendelegasikannya HANYA kepada agent yang sedang AKTIF di bawah ini:\n\n"
+        f"{catalog_desc}\n\n"
+        "Aturan pendelegasian & kolaborasi berantai:\n"
+        "1. Jika ada foto nota/struk atau pencatatan jual-beli/pengeluaran -> tugaskan `kasir_agent`. "
+        "Jika user juga ingin cek stok atau transaksi berpotensi membuat stok tipis, rangkai dengan `gudang_agent`.\n"
+        "2. Jika menanyakan rekap uang/laba/arus kas harian atau mingguan -> tugaskan `akuntan_agent`.\n"
+        "3. Jika menanyakan kenapa omzet turun, produk laris, atau minta strategi menyeluruh -> mulai dari `analis_agent`.\n"
+        "4. Jika meminta ide diskon/bundling yang aman secara margin -> tugaskan `promo_agent`. "
+        "Jika sekaligus minta materi konten/caption/poster, rangkai `promo_agent` -> `copywriter_agent`.\n"
+        "5. Jika pesan berupa pertanyaan pelanggan umum tentang produk/harga/ketersediaan -> tugaskan `balas_chat_agent`.\n"
+        "6. JANGAN menugaskan agent yang tidak ada di daftar aktif! Maksimal 5 langkah yang benar-benar relevan."
+    )
+    user_prompt = (
+        f"Usaha: {state['business_info'].get('name')}\n"
+        f"Lampiran Foto Nota: {'ADA (wajib libatkan kasir_agent bila aktif)' if has_image else 'TIDAK ADA'}\n"
+        f"Pesan Masuk: {state['user_message']}"
+    )
+
+    plan: ExecutionPlan = await planner_llm.ainvoke(
+        [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+    )
+
+    # Filter hanya agent yang benar-benar aktif agar 100% aman dari halusinasi
+    valid_steps: list[dict[str, Any]] = []
+    for idx, st in enumerate(plan.steps, start=1):
+        if st.agent_code in active_agents:
+            valid_steps.append(
+                {
+                    "step_number": len(valid_steps) + 1,
+                    "agent_code": st.agent_code,
+                    "task_title": st.task_title,
+                    "instruction": st.instruction,
+                    "reason": st.reason,
+                }
+            )
+
+    await event_bus.emit(
+        Event3D(
+            run_id=state["run_id"],
+            business_id=state["business_id"],
+            type="run.started",
+            state="thinking",
+            message=f"Manager menyusun rencana: {plan.goal_summary} ({len(valid_steps)} langkah)",
+            payload={
+                "goal_summary": plan.goal_summary,
+                "steps": valid_steps,
+            },
+        ),
+        repo=None,
+    )
+
+    return {
+        "goal_summary": plan.goal_summary,
+        "direct_reply": plan.direct_reply_if_no_agent,
+        "plan_steps": valid_steps,
+        "current_step_idx": 0,
+    }
+
+
+# ============================================================================
+# ROUTER CONDITIONAL EDGE
+# ============================================================================
+def route_next_step(state: OrchestratorState) -> str:
+    steps = state.get("plan_steps") or []
+    idx = state.get("current_step_idx", 0)
+    if idx < len(steps):
+        next_code = steps[idx]["agent_code"]
+        if next_code in SPECIALIST_NODES:
+            return next_code
+    return "synthesizer"
+
+
+# ============================================================================
+# FACTORY UNTUK SPECIALIST AGENT NODES + HANDOFF 3D
+# ============================================================================
+async def _emit_handoff_if_needed(
+    state: OrchestratorState, current_step: dict[str, Any], repo: BusinessRepository
+) -> None:
+    idx = state["current_step_idx"]
+    target_code = current_step["agent_code"]
+    target_meta = state["active_agents"][target_code]
+
+    if idx == 0:
+        await event_bus.emit(
+            Event3D(
+                run_id=state["run_id"],
+                business_id=state["business_id"],
+                type="agent.handoff",
+                agent_code="manager",
+                target_agent_code=target_code,
+                target_room_node=target_meta["room_node"],
+                state="walking_to",
+                message=f"Manager mendelegasikan tugas ke {target_meta['name']}: {current_step['task_title']}",
+                payload={"step": current_step},
+            ),
+            repo=None,
+        )
+    else:
+        prev_res = state["step_results"][-1]
+        await event_bus.emit(
+            Event3D(
+                run_id=state["run_id"],
+                business_id=state["business_id"],
+                type="agent.handoff",
+                agent_code=prev_res["agent_code"],
+                agent_id=state["active_agents"][prev_res["agent_code"]]["id"],
+                room_node=prev_res["room_node"],
+                target_agent_code=target_code,
+                target_room_node=target_meta["room_node"],
+                state="walking_to",
+                message=(
+                    f"{prev_res['agent_name']} mengoper hasil kerja ke "
+                    f"{target_meta['name']} ({target_meta['room_node']})"
+                ),
+                payload={"from_step": prev_res["step_number"], "to_step": current_step["step_number"]},
+            ),
+            repo=repo,
+        )
+
+
+def _make_specialist_node(agent_code: str):
+    async def _node(state: OrchestratorState, config: RunnableConfig) -> dict[str, Any]:
+        repo = _get_repo(config)
+        idx = state["current_step_idx"]
+        step_info = state["plan_steps"][idx]
+        agent_meta = state["active_agents"][agent_code]
+        shared_ctx = _build_shared_context(state["step_results"])
+        prefs = state["preferences"]
+        autonomy_mode = prefs.get("autonomy_mode", "ask_first")
+        tone = prefs.get("tone", "friendly")
+        biz_name = state["business_info"].get("name", "UMKM")
+
+        await _emit_handoff_if_needed(state, step_info, repo)
+
+        if agent_code == "kasir_agent":
+            res = await run_kasir_agent(
+                run_id=state["run_id"],
+                business_id=state["business_id"],
+                agent_meta=agent_meta,
+                instruction=step_info["instruction"],
+                user_message=state["user_message"],
+                shared_context=shared_ctx,
+                autonomy_mode=autonomy_mode,
+                origin_message_id=state.get("origin_message_id"),
+                receipt_image_b64=state.get("receipt_image_b64"),
+                receipt_mime_type=state.get("receipt_mime_type", "image/jpeg"),
+                repo=repo,
+            )
+        elif agent_code == "akuntan_agent":
+            res = await run_akuntan_agent(
+                run_id=state["run_id"],
+                business_id=state["business_id"],
+                agent_meta=agent_meta,
+                instruction=step_info["instruction"],
+                user_message=state["user_message"],
+                shared_context=shared_ctx,
+                tone=tone,
+                origin_message_id=state.get("origin_message_id"),
+                repo=repo,
+            )
+        elif agent_code == "gudang_agent":
+            res = await run_gudang_agent(
+                run_id=state["run_id"],
+                business_id=state["business_id"],
+                business_name=biz_name,
+                agent_meta=agent_meta,
+                instruction=step_info["instruction"],
+                user_message=state["user_message"],
+                shared_context=shared_ctx,
+                origin_message_id=state.get("origin_message_id"),
+                repo=repo,
+            )
+        elif agent_code == "analis_agent":
+            res = await run_analis_agent(
+                run_id=state["run_id"],
+                business_id=state["business_id"],
+                business_name=biz_name,
+                agent_meta=agent_meta,
+                instruction=step_info["instruction"],
+                user_message=state["user_message"],
+                shared_context=shared_ctx,
+                tone=tone,
+                origin_message_id=state.get("origin_message_id"),
+                repo=repo,
+            )
+        elif agent_code == "promo_agent":
+            res = await run_promo_agent(
+                run_id=state["run_id"],
+                business_id=state["business_id"],
+                business_name=biz_name,
+                agent_meta=agent_meta,
+                instruction=step_info["instruction"],
+                user_message=state["user_message"],
+                shared_context=shared_ctx,
+                origin_message_id=state.get("origin_message_id"),
+                repo=repo,
+            )
+        elif agent_code == "copywriter_agent":
+            res = await run_copywriter_agent(
+                run_id=state["run_id"],
+                business_id=state["business_id"],
+                business_name=biz_name,
+                agent_meta=agent_meta,
+                instruction=step_info["instruction"],
+                user_message=state["user_message"],
+                shared_context=shared_ctx,
+                tone=tone,
+                origin_message_id=state.get("origin_message_id"),
+                repo=repo,
+            )
+        else:
+            res = await run_balas_chat_agent(
+                run_id=state["run_id"],
+                business_id=state["business_id"],
+                business_info=state["business_info"],
+                agent_meta=agent_meta,
+                instruction=step_info["instruction"],
+                user_message=state["user_message"],
+                shared_context=shared_ctx,
+                tone=tone,
+                origin_message_id=state.get("origin_message_id"),
+                repo=repo,
+            )
+
+        step_record = {
+            "step_number": step_info["step_number"],
+            "agent_code": agent_code,
+            "agent_name": agent_meta["name"],
+            "room_node": agent_meta["room_node"],
+            "task_id": res.get("task_id"),
+            "status": res["status"],
+            "requires_approval": res.get("requires_approval", False),
+            "summary": res["summary"],
+            "data": res.get("data", {}),
+        }
+
+        new_results = [*state["step_results"], step_record]
+        new_approvals = list(state["pending_approvals"])
+        if step_record["requires_approval"]:
+            new_approvals.append(
+                {
+                    "task_id": step_record["task_id"],
+                    "agent_code": agent_code,
+                    "agent_name": agent_meta["name"],
+                    "summary": step_record["summary"],
+                    "draft": step_record["data"],
+                }
+            )
+
+        # Kembalikan agent sebelumnya (jika selesai dan tidak menunggu approval) ke idle
+        if not step_record["requires_approval"]:
+            await asyncio.to_thread(
+                repo.update_agent_live_status,
+                state["business_id"],
+                agent_meta["id"],
+                "idle",
+                "Siap menerima tugas",
+                None,
+            )
+
+        return {
+            "step_results": new_results,
+            "pending_approvals": new_approvals,
+            "current_step_idx": idx + 1,
+        }
+
+    return _node
+
+
+# ============================================================================
+# NODE AKHIR: SYNTHESIZER (Rangkuman Manager ke User)
+# ============================================================================
+async def synthesizer_node(
+    state: OrchestratorState, config: RunnableConfig
+) -> dict[str, Any]:
+    repo = _get_repo(config)
+    results = state.get("step_results") or []
+    tone = state["preferences"].get("tone", "friendly")
+
+    if not results:
+        reply = state.get("direct_reply") or (
+            "Halo! Saya Manager AI bisnis Anda. Silakan berikan instruksi seperti catat transaksi, "
+            "cek stok gudang, buat laporan keuangan, analisis penjualan, atau buat materi promosi."
+        )
+    else:
+        shared_ctx = _build_shared_context(results)
+        llm = get_chat_model(temperature=0.25)
+        resp = await llm.ainvoke(
+            [
+                SystemMessage(
+                    content=(
+                        f"Kamu adalah Manager AI untuk usaha '{state['business_info'].get('name')}' dengan gaya bahasa '{tone}'. "
+                        "Rangkum hasil kerja tim agent di bawah ini menjadi satu jawaban terpadu yang rapi, jelas, dan mudah dibaca pemilik UMKM. "
+                        "Jika ada item yang berstatus menunggu persetujuan (approval), ingatkan pemilik untuk menyetujuinya di panel tugas."
+                    )
+                ),
+                HumanMessage(
+                    content=f"Pesan Awal User: {state['user_message']}\n\nHasil Kerja Tim Agent:\n{shared_ctx}"
+                ),
+            ]
+        )
+        reply = extract_text_content(resp.content)
+
+    # Simpan balasan terpadu ke chat_messages
+    last_agent_id = None
+    if results:
+        last_code = results[-1]["agent_code"]
+        last_agent_id = state["active_agents"][last_code]["id"]
+
+    await asyncio.to_thread(
+        repo.add_chat_message,
+        state["session_id"],
+        "assistant",
+        reply,
+        last_agent_id,
+    )
+
+    await event_bus.emit(
+        Event3D(
+            run_id=state["run_id"],
+            business_id=state["business_id"],
+            type="run.completed",
+            state="idle",
+            message="Seluruh rangkaian tugas selesai dikoordinasikan oleh Manager.",
+            payload={
+                "steps_executed": len(results),
+                "pending_approvals_count": len(state.get("pending_approvals") or []),
+            },
+        ),
+        repo=None,
+    )
+
+    return {"final_reply": reply}
+
+
+def build_orchestrator_graph():
+    builder = StateGraph(OrchestratorState)
+    builder.add_node("manager_planner", manager_planner_node)
+    builder.add_node("synthesizer", synthesizer_node)
+
+    routing_map: dict[str, str] = {"synthesizer": "synthesizer"}
+    for code in SPECIALIST_NODES:
+        builder.add_node(code, _make_specialist_node(code))
+        routing_map[code] = code
+
+    builder.add_edge(START, "manager_planner")
+    builder.add_conditional_edges("manager_planner", route_next_step, routing_map)
+
+    for code in SPECIALIST_NODES:
+        builder.add_conditional_edges(code, route_next_step, routing_map)
+
+    builder.add_edge("synthesizer", END)
+
+    checkpointer = MemorySaver()
+    return builder.compile(checkpointer=checkpointer)
+
+
+# Singleton compiled LangGraph
+orchestrator_graph = build_orchestrator_graph()
+
+
+async def run_orchestration(
+    *,
+    business_id: str,
+    message: str,
+    repo: BusinessRepository,
+    session_id: str | None = None,
+    channel: str = "web",
+    receipt_image_b64: str | None = None,
+    receipt_mime_type: str = "image/jpeg",
+) -> OrchestrateResponse:
+    run_id = f"run_{uuid4().hex[:12]}"
+    ctx = await asyncio.to_thread(repo.get_business_context, business_id)
+
+    ensured_session_id = await asyncio.to_thread(
+        repo.ensure_chat_session, business_id, session_id, channel, message[:60]
+    )
+    user_msg_row = await asyncio.to_thread(
+        repo.add_chat_message, ensured_session_id, "user", message, None
+    )
+
+    active_map = {a["code"]: a for a in ctx["active_agents"]}
+
+    initial_state: OrchestratorState = {
+        "run_id": run_id,
+        "business_id": business_id,
+        "session_id": ensured_session_id,
+        "business_info": ctx["business"],
+        "preferences": ctx["preferences"],
+        "active_agents": active_map,
+        "user_message": message,
+        "origin_message_id": user_msg_row.get("id"),
+        "receipt_image_b64": receipt_image_b64,
+        "receipt_mime_type": receipt_mime_type,
+        "goal_summary": "",
+        "direct_reply": None,
+        "plan_steps": [],
+        "current_step_idx": 0,
+        "step_results": [],
+        "pending_approvals": [],
+        "final_reply": "",
+    }
+
+    try:
+        final_state = await orchestrator_graph.ainvoke(
+            initial_state,
+            config={
+                "configurable": {
+                    "thread_id": ensured_session_id,
+                    "repo": repo,
+                }
+            },
+        )
+    except Exception as exc:
+        await event_bus.emit(
+            Event3D(
+                run_id=run_id,
+                business_id=business_id,
+                type="run.failed",
+                state="error",
+                message=f"Eksekusi terhenti: {exc}",
+            )
+        )
+        raise
+
+    return OrchestrateResponse(
+        run_id=run_id,
+        business_id=business_id,
+        session_id=ensured_session_id,
+        goal_summary=final_state.get("goal_summary", ""),
+        final_reply=final_state.get("final_reply", ""),
+        steps=[AgentStepResult(**s) for s in final_state.get("step_results", [])],
+        pending_approvals=final_state.get("pending_approvals", []),
+    )
