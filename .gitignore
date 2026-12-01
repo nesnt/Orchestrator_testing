@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments & test cache
+.venv
+.pytest_cache/
+
+# Environment & local artifacts
+.env
+.env.*
+!.env.example
+*.db
+generated_assets/

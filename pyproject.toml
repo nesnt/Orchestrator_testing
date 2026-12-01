@@ -1,0 +1,33 @@
+[project]
+name = "be-orchestrator"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "nesnt", email = "nabn7822@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.165.0",
+    "google-genai>=3.6.1",
+    "httpx>=0.28.1",
+    "langchain-core>=1.8.5",
+    "langchain-google-genai>=4.5.3",
+    "langgraph>=1.2.24",
+    "pydantic-settings>=2.16.3",
+    "python-multipart>=0.0.34",
+    "supabase==2.34.1",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[project.scripts]
+be-orchestrator = "be_orchestrator:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
