@@ -39,7 +39,8 @@ async def get_business_context(
     business_id: str, repo: BusinessRepository = Depends(get_repo)
 ) -> dict[str, Any]:
     try:
-        return await asyncio.to_thread(repo.get_business_context, business_id)
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+        return await asyncio.to_thread(repo.get_business_context, resolved_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -100,8 +101,9 @@ async def orchestrate_json(
     repo: BusinessRepository = Depends(get_repo),
 ) -> OrchestrateResponse:
     try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, req.business_id)
         return await run_orchestration(
-            business_id=req.business_id,
+            business_id=resolved_id,
             message=req.message,
             repo=repo,
             session_id=req.session_id,
@@ -137,8 +139,9 @@ async def orchestrate_multipart(
             mime_type = receipt_file.content_type or "image/jpeg"
 
     try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
         return await run_orchestration(
-            business_id=business_id,
+            business_id=resolved_id,
             message=message,
             repo=repo,
             session_id=session_id,
@@ -165,7 +168,8 @@ async def list_tasks(
     limit: int = Query(default=30, ge=1, le=100),
     repo: BusinessRepository = Depends(get_repo),
 ) -> dict[str, Any]:
-    rows = await asyncio.to_thread(repo.list_business_tasks, business_id, status, limit)
+    resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+    rows = await asyncio.to_thread(repo.list_business_tasks, resolved_id, status, limit)
     return {"count": len(rows), "tasks": rows}
 
 
@@ -207,17 +211,18 @@ async def reset_demo_status(
     business_id: str,
     repo: BusinessRepository = Depends(get_repo),
 ) -> dict[str, Any]:
-    count = await asyncio.to_thread(repo.reset_all_agents_idle, business_id)
+    resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+    count = await asyncio.to_thread(repo.reset_all_agents_idle, resolved_id)
     await event_bus.emit(
         Event3D(
             run_id="demo_reset",
-            business_id=business_id,
+            business_id=resolved_id,
             type="run.completed",
             state="idle",
             message=f"Seluruh {count} agent direset ke status idle.",
         )
     )
-    return {"business_id": business_id, "reset_agents": count}
+    return {"business_id": resolved_id, "reset_agents": count}
 
 
 @router.post(

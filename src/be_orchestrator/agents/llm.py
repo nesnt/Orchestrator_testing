@@ -116,7 +116,8 @@ def extract_receipt_multimodal(
     system_instruction = (
         "Kamu adalah Agen Kasir UMKM yang teliti. Ekstrak detail transaksi (income untuk penjualan, "
         "expense untuk pengeluaran/belanja) dalam Rupiah. Cocokkan nama produk dengan daftar produk toko "
-        "jika merupakan penjualan produk.\n\n"
+        "jika merupakan penjualan produk. Jika user menyebut penjualan produk tanpa total Rupiah eksplisit, "
+        "hitung unit_price dari harga Jual produk di Daftar Produk Toko dan kalikan dengan quantity untuk mengisi total_amount.\n\n"
         f"Daftar Produk Toko:\n{products_summary}\n\n"
         f"Daftar Kategori Transaksi:\n{categories_summary}"
     )

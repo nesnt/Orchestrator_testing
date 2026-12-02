@@ -38,11 +38,111 @@ def get_supabase_client(user_jwt: str | None = None) -> Client:
     )
 
 
+VALID_GOODS_UNITS = {
+    "pcs",
+    "cup",
+    "porsi",
+    "bungkus",
+    "pack",
+    "pouch",
+    "botol",
+    "kotak",
+    "box",
+    "lusin",
+    "gram",
+    "kg",
+    "liter",
+    "ml",
+    "meter",
+    "roll",
+    "paket",
+}
+
+UNIT_SYNONYMS: dict[str, str] = {
+    "biji": "pcs",
+    "buah": "pcs",
+    "butir": "pcs",
+    "potong": "pcs",
+    "unit": "pcs",
+    "item": "pcs",
+    "gelas": "cup",
+    "piring": "porsi",
+    "mangkok": "porsi",
+    "mangkuk": "porsi",
+    "sachet": "bungkus",
+    "kantong": "bungkus",
+    "kardus": "box",
+    "dus": "box",
+    "gr": "gram",
+    "g": "gram",
+    "kilogram": "kg",
+    "kilo": "kg",
+    "l": "liter",
+    "ltr": "liter",
+    "mililiter": "ml",
+    "cc": "ml",
+}
+
+
+def normalize_goods_unit(raw_unit: str | None) -> str:
+    if not raw_unit:
+        return "pcs"
+    cleaned = raw_unit.strip().lower()
+    if cleaned in VALID_GOODS_UNITS:
+        return cleaned
+    return UNIT_SYNONYMS.get(cleaned, "pcs")
+
+
 class BusinessRepository:
     """Repository terpusat yang memetakan skema THREEPROJECTKM di Supabase."""
 
-    def __init__(self, client: Client):
+    def __init__(self, client: Client, authenticated_user_id: str | None = None):
         self.db = client
+        self.authenticated_user_id = authenticated_user_id
+
+    def resolve_business_id(self, requested_business_id: str | None = None) -> str:
+        """
+        Menyelaraskan business_id dengan akun yang sedang login (owner_id == authenticated_user_id).
+        Jika request memiliki Bearer JWT user yang valid, selalu pastikan bisnis milik user tersebut
+        (urutan created_at terbaru sama dengan frontend).
+        """
+        clean_req = (requested_business_id or "").strip()
+        if self.authenticated_user_id:
+            owned_res = (
+                self.db.table("businesses")
+                .select("id, name, created_at")
+                .eq("owner_id", self.authenticated_user_id)
+                .order("created_at", desc=True)
+                .execute()
+            )
+            owned = owned_res.data or []
+            if owned:
+                owned_ids = {row["id"] for row in owned}
+                if clean_req and clean_req in owned_ids:
+                    return clean_req
+                return str(owned[0]["id"])
+
+            created_res = (
+                self.db.table("businesses")
+                .insert(
+                    {
+                        "owner_id": self.authenticated_user_id,
+                        "name": "Usaha Saya",
+                        "template_id": 1,
+                        "timezone": "Asia/Jakarta",
+                        "onboarding_completed_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+                .select("id")
+                .single()
+                .execute()
+            )
+            if created_res.data:
+                return str(created_res.data["id"])
+
+        if clean_req:
+            return clean_req
+        raise ValueError("business_id tidak ditemukan untuk sesi ini.")
 
     # ------------------------------------------------------------------
     # Business, Preferences & Catalog Agents
@@ -503,24 +603,18 @@ class BusinessRepository:
         matched_items: list[dict[str, Any]] = []
         if txn_type == "income" and items:
             products = self.get_products(business_id)
+            computed_total = 0.0
             for item in items:
                 p_name = str(item.get("product_name", "")).strip().lower()
                 qty = float(item.get("quantity", 0))
                 u_price = float(item.get("unit_price", 0))
                 if not p_name or qty <= 0:
                     continue
-                matched = next(
-                    (
-                        p
-                        for p in products
-                        if p_name == p["name"].lower()
-                        or p_name in p["name"].lower()
-                        or p["name"].lower() in p_name
-                    ),
-                    None,
-                )
+                matched = self._match_product(products, p_name)
                 if matched:
                     cur_stock = matched.get("stock_qty")
+                    resolved_price = u_price if u_price > 0 else float(matched.get("price") or 0)
+                    computed_total += qty * resolved_price
                     # Hindari error CHECK constraint stock_qty >= 0 pada trigger trg_items_adjust_stock
                     if cur_stock is None or float(cur_stock) >= qty:
                         self.db.table("transaction_items").insert(
@@ -528,50 +622,384 @@ class BusinessRepository:
                                 "transaction_id": txn["id"],
                                 "product_id": matched["id"],
                                 "quantity": qty,
-                                "unit_price": u_price if u_price > 0 else float(matched["price"]),
+                                "unit_price": resolved_price,
                             }
                         ).execute()
+                        # Pastikan stok terpotong jika trigger DB belum mengurangi stock_qty
+                        if cur_stock is not None:
+                            chk = (
+                                self.db.table("products")
+                                .select("stock_qty")
+                                .eq("id", matched["id"])
+                                .limit(1)
+                                .execute()
+                            )
+                            after_qty = (
+                                float(chk.data[0]["stock_qty"])
+                                if chk.data and chk.data[0].get("stock_qty") is not None
+                                else float(cur_stock)
+                            )
+                            if abs(after_qty - float(cur_stock)) < 1e-6:
+                                new_s = max(0.0, float(cur_stock) - qty)
+                                self.db.table("products").update(
+                                    {
+                                        "stock_qty": new_s,
+                                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                                    }
+                                ).eq("id", matched["id"]).execute()
+                                after_qty = new_s
+                            matched["stock_qty"] = after_qty
                         matched_items.append(
                             {
                                 "product_id": matched["id"],
                                 "product_name": matched["name"],
                                 "quantity": qty,
+                                "remaining_stock": matched.get("stock_qty"),
                             }
                         )
+            if float(amount or 0) <= 0 and computed_total > 0:
+                self.db.table("transactions").update(
+                    {"amount": round(computed_total, 2)}
+                ).eq("id", txn["id"]).execute()
+                txn["amount"] = round(computed_total, 2)
 
         return {"transaction": txn, "matched_stock_items": matched_items}
+
+    @staticmethod
+    def _match_product(
+        products: list[dict[str, Any]], raw_name: str
+    ) -> dict[str, Any] | None:
+        target = raw_name.strip().lower()
+        if not target:
+            return products[0] if len(products) == 1 else None
+        if target in {"barang", "produk", "stok", "menu", "item"} and len(products) == 1:
+            return products[0]
+        for p in products:
+            if p["name"].strip().lower() == target:
+                return p
+        for p in products:
+            pname = p["name"].strip().lower()
+            if target in pname or pname in target:
+                return p
+        return None
+
+    def apply_stock_mutations(
+        self, business_id: str, mutations: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """
+        Mengeksekusi perubahan langsung pada public.products (selaras dengan halaman Stok FE:
+        item_type='goods', deleted_at=None, unit ternormalisasi, updated_at terbaru).
+        """
+        products = self.get_products(business_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        created: list[dict[str, Any]] = []
+        updated: list[dict[str, Any]] = []
+        deleted: list[dict[str, Any]] = []
+        skipped: list[str] = []
+
+        for mut in mutations:
+            action = str(mut.get("action") or "add_stock").strip()
+            raw_name = str(mut.get("product_name") or "").strip()
+            matched = self._match_product(products, raw_name)
+
+            if action == "delete_product":
+                if not matched:
+                    skipped.append(f"Produk '{raw_name}' tidak ditemukan untuk dihapus.")
+                    continue
+                self.db.table("products").update(
+                    {"deleted_at": now_iso, "updated_at": now_iso}
+                ).eq("id", matched["id"]).eq("business_id", business_id).execute()
+                products = [p for p in products if p["id"] != matched["id"]]
+                deleted.append({"product_id": matched["id"], "product_name": matched["name"]})
+                continue
+
+            if action == "create_product":
+                exact_existing = next(
+                    (
+                        p
+                        for p in products
+                        if p["name"].strip().lower() == raw_name.lower()
+                    ),
+                    None,
+                )
+                unit_val = normalize_goods_unit(mut.get("unit"))
+                init_stock = (
+                    max(0.0, float(mut["stock_qty"]))
+                    if mut.get("stock_qty") is not None
+                    else max(0.0, float(mut.get("quantity_delta") or 0.0))
+                )
+                min_s = (
+                    max(0.0, float(mut["min_stock"]))
+                    if mut.get("min_stock") is not None
+                    else 5.0
+                )
+                sell_price = (
+                    max(0.0, round(float(mut["price"]), 2))
+                    if mut.get("price") is not None
+                    else 0.0
+                )
+                cost_p = (
+                    max(0.0, round(float(mut["cost_price"]), 2))
+                    if mut.get("cost_price") is not None
+                    else None
+                )
+                sku_val = str(mut["sku"]).strip() if mut.get("sku") else None
+
+                if exact_existing:
+                    old_stock = float(exact_existing.get("stock_qty") or 0.0)
+                    new_stock = (
+                        init_stock
+                        if mut.get("stock_qty") is not None
+                        else old_stock + max(0.0, float(mut.get("quantity_delta") or 0.0))
+                    )
+                    upd_fields: dict[str, Any] = {
+                        "item_type": "goods",
+                        "stock_qty": new_stock,
+                        "updated_at": now_iso,
+                    }
+                    if mut.get("price") is not None:
+                        upd_fields["price"] = sell_price
+                    if mut.get("cost_price") is not None:
+                        upd_fields["cost_price"] = cost_p
+                    if mut.get("min_stock") is not None:
+                        upd_fields["min_stock"] = min_s
+                    if mut.get("unit") is not None:
+                        upd_fields["unit"] = unit_val
+                    if sku_val:
+                        upd_fields["sku"] = sku_val
+                    res = (
+                        self.db.table("products")
+                        .update(upd_fields)
+                        .eq("id", exact_existing["id"])
+                        .eq("business_id", business_id)
+                        .execute()
+                    )
+                    row = res.data[0] if res.data else {**exact_existing, **upd_fields}
+                    exact_existing.update(row)
+                    updated.append(
+                        {
+                            "product_id": exact_existing["id"],
+                            "product_name": exact_existing["name"],
+                            "old_stock": old_stock,
+                            "new_stock": new_stock,
+                            "price": row.get("price"),
+                            "min_stock": row.get("min_stock"),
+                            "unit": row.get("unit") or unit_val,
+                        }
+                    )
+                else:
+                    clean_title = raw_name or "Produk Baru"
+                    ins_payload: dict[str, Any] = {
+                        "business_id": business_id,
+                        "item_type": "goods",
+                        "name": clean_title,
+                        "sku": sku_val,
+                        "unit": unit_val,
+                        "price": sell_price,
+                        "cost_price": cost_p,
+                        "stock_qty": init_stock,
+                        "min_stock": min_s,
+                        "updated_at": now_iso,
+                    }
+                    res = self.db.table("products").insert(ins_payload).execute()
+                    new_row = res.data[0] if res.data else ins_payload
+                    products.append(new_row)
+                    created.append(
+                        {
+                            "product_id": new_row.get("id"),
+                            "product_name": new_row.get("name", clean_title),
+                            "stock_qty": init_stock,
+                            "min_stock": min_s,
+                            "price": sell_price,
+                            "cost_price": cost_p,
+                            "unit": unit_val,
+                        }
+                    )
+                continue
+
+            # add_stock / reduce_stock / update_product
+            if not matched:
+                # Jika user menyebut nama produk spesifik yang belum ada saat add_stock/update_product, buat produk baru otomatis
+                if raw_name and raw_name.lower() not in {"barang", "produk", "stok", "menu", "item"} and action in {"add_stock", "update_product"}:
+                    unit_val = normalize_goods_unit(mut.get("unit"))
+                    init_qty = (
+                        max(0.0, float(mut["stock_qty"]))
+                        if mut.get("stock_qty") is not None
+                        else max(0.0, float(mut.get("quantity_delta") or 0.0))
+                    )
+                    min_s = (
+                        max(0.0, float(mut["min_stock"]))
+                        if mut.get("min_stock") is not None
+                        else 5.0
+                    )
+                    sell_price = (
+                        max(0.0, round(float(mut["price"]), 2))
+                        if mut.get("price") is not None
+                        else 0.0
+                    )
+                    cost_p = (
+                        max(0.0, round(float(mut["cost_price"]), 2))
+                        if mut.get("cost_price") is not None
+                        else None
+                    )
+                    ins_payload = {
+                        "business_id": business_id,
+                        "item_type": "goods",
+                        "name": raw_name,
+                        "sku": str(mut["sku"]).strip() if mut.get("sku") else None,
+                        "unit": unit_val,
+                        "price": sell_price,
+                        "cost_price": cost_p,
+                        "stock_qty": init_qty,
+                        "min_stock": min_s,
+                        "updated_at": now_iso,
+                    }
+                    res = self.db.table("products").insert(ins_payload).execute()
+                    new_row = res.data[0] if res.data else ins_payload
+                    products.append(new_row)
+                    created.append(
+                        {
+                            "product_id": new_row.get("id"),
+                            "product_name": new_row.get("name", raw_name),
+                            "stock_qty": init_qty,
+                            "min_stock": min_s,
+                            "price": sell_price,
+                            "cost_price": cost_p,
+                            "unit": unit_val,
+                        }
+                    )
+                else:
+                    skipped.append(f"Produk '{raw_name or '(tanpa nama)'}' tidak ditemukan di daftar stok.")
+                continue
+
+            old_stock = float(matched.get("stock_qty") or 0.0)
+            if action == "add_stock":
+                delta = abs(
+                    float(
+                        mut["quantity_delta"]
+                        if mut.get("quantity_delta") is not None
+                        else (mut.get("stock_qty") or 0.0)
+                    )
+                )
+                new_stock = old_stock + delta
+            elif action == "reduce_stock":
+                delta = abs(
+                    float(
+                        mut["quantity_delta"]
+                        if mut.get("quantity_delta") is not None
+                        else (mut.get("stock_qty") or 0.0)
+                    )
+                )
+                new_stock = max(0.0, old_stock - delta)
+            else:  # update_product
+                if mut.get("stock_qty") is not None:
+                    new_stock = max(0.0, float(mut["stock_qty"]))
+                elif mut.get("quantity_delta") is not None:
+                    new_stock = max(0.0, old_stock + float(mut["quantity_delta"]))
+                else:
+                    new_stock = old_stock
+
+            upd_fields = {
+                "item_type": "goods",
+                "stock_qty": new_stock,
+                "updated_at": now_iso,
+            }
+            if mut.get("new_name"):
+                upd_fields["name"] = str(mut["new_name"]).strip()
+            if mut.get("price") is not None:
+                upd_fields["price"] = max(0.0, round(float(mut["price"]), 2))
+            if mut.get("cost_price") is not None:
+                upd_fields["cost_price"] = max(0.0, round(float(mut["cost_price"]), 2))
+            if mut.get("min_stock") is not None:
+                upd_fields["min_stock"] = max(0.0, float(mut["min_stock"]))
+            if mut.get("unit") is not None:
+                upd_fields["unit"] = normalize_goods_unit(mut.get("unit"))
+            if mut.get("sku") is not None and str(mut["sku"]).strip():
+                upd_fields["sku"] = str(mut["sku"]).strip()
+
+            res = (
+                self.db.table("products")
+                .update(upd_fields)
+                .eq("id", matched["id"])
+                .eq("business_id", business_id)
+                .execute()
+            )
+            row = res.data[0] if res.data else {**matched, **upd_fields}
+            matched.update(row)
+            updated.append(
+                {
+                    "product_id": matched["id"],
+                    "product_name": matched["name"],
+                    "old_stock": old_stock,
+                    "new_stock": new_stock,
+                    "price": matched.get("price"),
+                    "min_stock": matched.get("min_stock"),
+                    "unit": matched.get("unit") or "pcs",
+                }
+            )
+
+        return {
+            "created": created,
+            "updated": updated,
+            "deleted": deleted,
+            "skipped": skipped,
+        }
 
     def apply_restock(
         self, business_id: str, restock_items: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
         products = self.get_products(business_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
         updated: list[dict[str, Any]] = []
         for item in restock_items:
-            p_name = str(item.get("product_name", "")).strip().lower()
+            raw_name = str(item.get("product_name", "")).strip()
             add_qty = float(item.get("suggested_order_qty", 0))
-            if add_qty <= 0:
+            if not raw_name or add_qty <= 0:
                 continue
-            matched = next(
-                (
-                    p
-                    for p in products
-                    if p_name == p["name"].lower()
-                    or p_name in p["name"].lower()
-                    or p["name"].lower() in p_name
-                ),
-                None,
-            )
-            if matched and matched.get("stock_qty") is not None:
-                new_qty = float(matched["stock_qty"]) + add_qty
-                self.db.table("products").update({"stock_qty": new_qty}).eq(
-                    "id", matched["id"]
-                ).execute()
+            matched = self._match_product(products, raw_name)
+            if matched:
+                old_qty = float(matched.get("stock_qty") or 0.0)
+                new_qty = old_qty + add_qty
+                self.db.table("products").update(
+                    {
+                        "item_type": "goods",
+                        "stock_qty": new_qty,
+                        "updated_at": now_iso,
+                    }
+                ).eq("id", matched["id"]).eq("business_id", business_id).execute()
+                matched["stock_qty"] = new_qty
                 updated.append(
                     {
                         "product_id": matched["id"],
                         "product_name": matched["name"],
-                        "old_stock": float(matched["stock_qty"]),
+                        "old_stock": old_qty,
                         "new_stock": new_qty,
+                    }
+                )
+            else:
+                min_s = max(0.0, float(item.get("min_stock") or 5.0))
+                unit_cost = float(item.get("estimated_unit_cost") or 0.0)
+                ins = {
+                    "business_id": business_id,
+                    "item_type": "goods",
+                    "name": raw_name,
+                    "sku": item.get("sku"),
+                    "unit": "pcs",
+                    "price": unit_cost,
+                    "cost_price": unit_cost if unit_cost > 0 else None,
+                    "stock_qty": add_qty,
+                    "min_stock": min_s,
+                    "updated_at": now_iso,
+                }
+                res = self.db.table("products").insert(ins).execute()
+                new_row = res.data[0] if res.data else ins
+                products.append(new_row)
+                updated.append(
+                    {
+                        "product_id": new_row.get("id"),
+                        "product_name": new_row.get("name", raw_name),
+                        "old_stock": 0.0,
+                        "new_stock": add_qty,
                     }
                 )
         return updated

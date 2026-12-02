@@ -53,8 +53,8 @@ def _build_shared_context(step_results: list[dict[str, Any]]) -> str:
     chunks = []
     for r in step_results:
         chunks.append(
-            f"[Langkah {r['step_number']} - {r['agent_name']} ({r['agent_code']})]:\n"
-            f"Ringkasan: {r['summary']}\nData: {str(r.get('data', {}))[:1500]}"
+            f"[Langkah {r['step_number']} - {r['agent_name']} ({r['agent_code']}) | Status: {r['status']}]:\n"
+            f"Ringkasan: {r['summary']}\nData: {str(r.get('data', {}))[:1800]}"
         )
     return "\n\n".join(chunks)
 
@@ -92,14 +92,16 @@ async def manager_planner_node(
         "dan mendelegasikannya HANYA kepada agent yang sedang AKTIF di bawah ini:\n\n"
         f"{catalog_desc}\n\n"
         "Aturan pendelegasian & kolaborasi berantai:\n"
-        "1. Jika ada foto nota/struk atau pencatatan jual-beli/pengeluaran -> tugaskan `kasir_agent`. "
-        "Jika user juga ingin cek stok atau transaksi berpotensi membuat stok tipis, rangkai dengan `gudang_agent`.\n"
-        "2. Jika menanyakan rekap uang/laba/arus kas harian atau mingguan -> tugaskan `akuntan_agent`.\n"
-        "3. Jika menanyakan kenapa omzet turun, produk laris, atau minta strategi menyeluruh -> mulai dari `analis_agent`.\n"
-        "4. Jika meminta ide diskon/bundling yang aman secara margin -> tugaskan `promo_agent`. "
+        "1. Jika user ingin menambah menu/produk/barang baru, menambah/mengurangi/mengubah jumlah stok, "
+        "mengubah harga jual/modal/batas minimum stok, menghapus produk/menu, ATAU mengecek stok gudang -> tugaskan `gudang_agent`.\n"
+        "2. Jika ada foto nota/struk atau pencatatan transaksi penjualan (income) maupun belanja/pengeluaran kas (expense) -> tugaskan `kasir_agent`. "
+        "Jika user membeli stok baru sekaligus ingin memasukkan/menambahkannya ke inventaris stok, atau mencatat penjualan sekaligus cek stok tipis, rangkai `kasir_agent` -> `gudang_agent`.\n"
+        "3. Jika menanyakan rekap uang/laba/arus kas harian atau mingguan -> tugaskan `akuntan_agent`.\n"
+        "4. Jika menanyakan kenapa omzet turun, produk laris, atau minta strategi menyeluruh -> mulai dari `analis_agent`.\n"
+        "5. Jika meminta ide diskon/bundling yang aman secara margin -> tugaskan `promo_agent`. "
         "Jika sekaligus minta materi konten/caption/poster, rangkai `promo_agent` -> `copywriter_agent`.\n"
-        "5. Jika pesan berupa pertanyaan pelanggan umum tentang produk/harga/ketersediaan -> tugaskan `balas_chat_agent`.\n"
-        "6. JANGAN menugaskan agent yang tidak ada di daftar aktif! Maksimal 5 langkah yang benar-benar relevan."
+        "6. Jika pesan berupa pertanyaan pelanggan umum tentang produk/harga/ketersediaan -> tugaskan `balas_chat_agent`.\n"
+        "7. JANGAN menugaskan agent yang tidak ada di daftar aktif! Maksimal 5 langkah yang benar-benar relevan."
     )
     user_prompt = (
         f"Usaha: {state['business_info'].get('name')}\n"
@@ -258,6 +260,7 @@ def _make_specialist_node(agent_code: str):
                 instruction=step_info["instruction"],
                 user_message=state["user_message"],
                 shared_context=shared_ctx,
+                autonomy_mode=autonomy_mode,
                 origin_message_id=state.get("origin_message_id"),
                 repo=repo,
             )
@@ -381,8 +384,10 @@ async def synthesizer_node(
                 SystemMessage(
                     content=(
                         f"Kamu adalah Manager AI untuk usaha '{state['business_info'].get('name')}' dengan gaya bahasa '{tone}'. "
-                        "Rangkum hasil kerja tim agent di bawah ini menjadi satu jawaban terpadu yang rapi, jelas, dan mudah dibaca pemilik UMKM. "
-                        "Jika ada item yang berstatus menunggu persetujuan (approval), ingatkan pemilik untuk menyetujuinya di panel tugas."
+                        "Rangkum hasil kerja tim agent di bawah ini secara AKURAT sesuai fakta `Status` dan `Ringkasan` tiap langkah:\n"
+                        "- Jika Status langkah adalah `completed`, sampaikan bahwa perubahan/pencatatan SUDAH berhasil disimpan ke sistem.\n"
+                        "- Jika Status langkah adalah `awaiting_approval`, JANGAN mengklaim data sudah tersimpan; jelaskan bahwa draf sudah siap dan menunggu pemilik menekan tombol Setujui di ruang chat.\n"
+                        "- JANGAN mengarang angka atau mengklaim produk/transaksi berhasil ditambah jika tidak tercantum di `execution_result` / `Ringkasan`."
                     )
                 ),
                 HumanMessage(

@@ -357,6 +357,25 @@ async def run_akuntan_agent(
     }
 
 
+def _format_stock_mutation_summary(mut_res: dict[str, Any], fallback: str = "") -> str:
+    parts: list[str] = []
+    for c in mut_res.get("created") or []:
+        parts.append(
+            f"Menu/barang baru '{c['product_name']}' berhasil ditambahkan "
+            f"(Stok: {c['stock_qty']:g} {c.get('unit') or 'pcs'}, Min: {c['min_stock']:g}, Harga: Rp{float(c.get('price') or 0):,.0f})."
+        )
+    for u in mut_res.get("updated") or []:
+        parts.append(
+            f"Stok '{u['product_name']}' diperbarui dari {float(u['old_stock']):g} menjadi {float(u['new_stock']):g} {u.get('unit') or 'pcs'} "
+            f"(Harga: Rp{float(u.get('price') or 0):,.0f}, Min: {float(u.get('min_stock') or 0):g})."
+        )
+    for d in mut_res.get("deleted") or []:
+        parts.append(f"Produk '{d['product_name']}' dihapus dari daftar stok.")
+    for s in mut_res.get("skipped") or []:
+        parts.append(str(s))
+    return " ".join(parts) if parts else (fallback or "Data stok berhasil diperbarui.")
+
+
 # ============================================================================
 # 3. AGEN GUDANG (Operasional - Room_Stock)
 # ============================================================================
@@ -369,6 +388,7 @@ async def run_gudang_agent(
     instruction: str,
     user_message: str,
     shared_context: str,
+    autonomy_mode: str = "allow_all",
     origin_message_id: int | None,
     repo: BusinessRepository,
 ) -> dict[str, Any]:
@@ -379,7 +399,7 @@ async def run_gudang_agent(
         business_id,
         agent_id,
         "update_stock",
-        "Audit stok gudang & draf order supplier",
+        "Kelola menu, inventaris stok & gudang",
         {"instruction": instruction},
         "in_progress",
         False,
@@ -396,7 +416,7 @@ async def run_gudang_agent(
             agent_id=agent_id,
             room_node=room_node,
             state="working",
-            message="Memeriksa inventaris barang & ambang stok minimum...",
+            message="Memproses data menu & inventaris stok barang...",
             payload={"task_id": task_id},
         ),
         repo=repo,
@@ -411,23 +431,116 @@ async def run_gudang_agent(
         [
             SystemMessage(
                 content=(
-                    f"Kamu adalah Agen Gudang untuk usaha '{business_name}'. "
-                    "Periksa produk yang stoknya di bawah min_stock ([STOK MENIPIS!]) atau habis (0). "
-                    "Buat draf pesan restock ke supplier yang sopan dan jelas beserta saran jumlah order."
+                    f"Kamu adalah Agen Gudang & Inventaris Menu untuk usaha '{business_name}'.\n"
+                    "Tentukan `intent` secara presisi dari perintah user:\n"
+                    "1. `direct_mutation`: Gunakan jika user meminta:\n"
+                    "   - Menambah menu baru / produk baru / barang baru -> `action='create_product'` "
+                    "(isi `product_name`, `stock_qty` stok awal default 0 bila tak disebut, `min_stock` default 5 bila tak disebut, "
+                    "`price` harga jual Rp, `cost_price` harga modal/HPP bila disebut, `unit` seperti pcs/cup/porsi/bungkus/botol/gram/kg/liter/ml).\n"
+                    "   - Menambah jumlah stok barang yang sudah ada (mis. 'tambah stok X 5 biji') -> `action='add_stock'`, isi `quantity_delta`.\n"
+                    "   - Mengurangi stok barang rusak/terpakai -> `action='reduce_stock'`, isi `quantity_delta`.\n"
+                    "   - Mengubah angka stok eksak, harga jual, HPP, batas minimum, atau nama barang -> `action='update_product'`.\n"
+                    "   - Menghapus barang/menu dari stok -> `action='delete_product'`.\n"
+                    "   PENTING untuk `direct_mutation`:\n"
+                    "   - JANGAN mencampur produk lain yang tidak diminta user ke dalam `mutations` atau `restock_items`!\n"
+                    "   - Set `needs_restock=False` dan kosongkan `restock_items`.\n"
+                    "   - Jika user berkata 'tambah stok barang X biji' tanpa menyebut nama barang dan di Data Stok hanya ada 1 produk, gunakan nama produk tunggal tersebut. "
+                    "Namun jika ada >1 produk dan tidak jelas produk mana yang dimaksud, pilih `intent='info_only'` dan tanyakan nama produknya di `summary`.\n"
+                    "2. `audit_po`: Gunakan HANYA jika user meminta mengecek/mengaudit stok menipis atau membuat draf PO pesanan ke supplier. "
+                    "Periksa produk dengan [STOK MENIPIS!] atau stok 0, isi `needs_restock=True`, `restock_items`, dan `supplier_message_draft`.\n"
+                    "3. `info_only`: Gunakan jika user hanya bertanya daftar/jumlah stok tanpa mengubah data."
                 )
             ),
             HumanMessage(
                 content=(
-                    f"Instruksi: {instruction}\nPesan User: {user_message}\n"
-                    f"Konteks Sebelumnya: {shared_context}\n\nData Stok Saat Ini:\n{products_txt}"
+                    f"Instruksi Manager: {instruction}\nPesan Asli User: {user_message}\n"
+                    f"Konteks Agent Lain: {shared_context}\n\n"
+                    f"Data Stok Saat Ini ({len(products)} produk):\n{products_txt}"
                 )
             ),
         ]
     )
     out_dict = gudang_out.model_dump()
 
-    # Jika ada kebutuhan restock ke supplier, minta approval pemilik sebelum order/update stok dieksekusi
-    if gudang_out.needs_restock and gudang_out.restock_items:
+    # JALUR 1: Mutasi langsung menu / stok oleh pemilik usaha
+    if gudang_out.intent == "direct_mutation" and gudang_out.mutations:
+        mut_list = [m.model_dump() for m in gudang_out.mutations]
+        if autonomy_mode == "ask_first":
+            draft_desc = ", ".join(
+                f"{m.action} '{m.product_name}'" for m in gudang_out.mutations
+            )
+            summary = (
+                f"Draf perubahan inventaris ({draft_desc}) siap dijalankan dan menunggu persetujuan pemilik."
+            )
+            await asyncio.to_thread(
+                repo.update_agent_task,
+                task_id,
+                "awaiting_approval",
+                summary,
+                None,
+                out_dict,
+            )
+            await event_bus.emit(
+                Event3D(
+                    run_id=run_id,
+                    business_id=business_id,
+                    type="approval.required",
+                    agent_code="gudang_agent",
+                    agent_id=agent_id,
+                    room_node=room_node,
+                    state="waiting_approval",
+                    message=summary,
+                    payload={"task_id": task_id, "action": "update_stock", "draft": out_dict},
+                ),
+                repo=repo,
+                current_task_id=task_id,
+            )
+            return {
+                "task_id": task_id,
+                "status": "awaiting_approval",
+                "requires_approval": True,
+                "summary": summary,
+                "data": out_dict,
+            }
+
+        # Mode allow_all -> langsung eksekusi ke public.products di Supabase!
+        mut_res = await asyncio.to_thread(
+            repo.apply_stock_mutations, business_id, mut_list
+        )
+        summary = _format_stock_mutation_summary(mut_res, gudang_out.summary)
+        merged_data = {**out_dict, "execution_result": mut_res}
+        await asyncio.to_thread(
+            repo.update_agent_task,
+            task_id,
+            "completed",
+            summary,
+            None,
+            merged_data,
+        )
+        await event_bus.emit(
+            Event3D(
+                run_id=run_id,
+                business_id=business_id,
+                type="artifact.created",
+                agent_code="gudang_agent",
+                agent_id=agent_id,
+                room_node=room_node,
+                state="done",
+                message=summary,
+                payload={"task_id": task_id, "stock_mutated": True, "result": mut_res},
+            ),
+            repo=repo,
+        )
+        return {
+            "task_id": task_id,
+            "status": "completed",
+            "requires_approval": False,
+            "summary": summary,
+            "data": merged_data,
+        }
+
+    # JALUR 2: Audit stok menipis & Draf PO ke supplier (selalu minta konfirmasi sebelum order)
+    if gudang_out.intent == "audit_po" and gudang_out.needs_restock and gudang_out.restock_items:
         summary = (
             f"Ditemukan {len(gudang_out.restock_items)} produk menipis/habis. "
             "Draf PO ke supplier telah disiapkan dan menunggu persetujuan Anda."
@@ -956,6 +1069,11 @@ async def resolve_task_approval(
         )
 
     business_id = task["business_id"]
+    if repo.authenticated_user_id:
+        allowed_biz_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+        if allowed_biz_id != business_id:
+            raise ValueError("Anda tidak memiliki akses untuk memproses tugas bisnis lain.")
+
     agent_id = task["agent_id"]
     agent_info = task.get("agents") or {}
     agent_code = agent_info.get("code", "kasir_agent")
@@ -1005,14 +1123,22 @@ async def resolve_task_approval(
             f"Rp{float(payload.get('total_amount', 0)):,.0f}."
         )
     elif action == "update_stock":
-        restock_items = payload.get("restock_items", [])
-        updated_stocks = await asyncio.to_thread(
-            repo.apply_restock, business_id, restock_items
-        )
-        exec_result = {"updated_stocks": updated_stocks}
-        summary = (
-            f"Disetujui: Pesanan supplier diproses & stok {len(updated_stocks)} produk telah diperbarui."
-        )
+        mutations = payload.get("mutations") or []
+        restock_items = payload.get("restock_items") or []
+        if mutations:
+            mut_res = await asyncio.to_thread(
+                repo.apply_stock_mutations, business_id, mutations
+            )
+            exec_result = {"stock_mutations": mut_res}
+            summary = f"Disetujui: {_format_stock_mutation_summary(mut_res)}"
+        else:
+            updated_stocks = await asyncio.to_thread(
+                repo.apply_restock, business_id, restock_items
+            )
+            exec_result = {"updated_stocks": updated_stocks}
+            summary = (
+                f"Disetujui: Pesanan supplier diproses & stok {len(updated_stocks)} produk telah diperbarui."
+            )
     else:
         summary = f"Disetujui oleh pemilik bisnis{f': {note}' if note else '.'}"
 

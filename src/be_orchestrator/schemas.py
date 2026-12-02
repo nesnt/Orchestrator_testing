@@ -124,11 +124,75 @@ class RestockItemDraft(BaseModel):
     estimated_unit_cost: float
 
 
+StockMutationAction = Literal[
+    "create_product",
+    "add_stock",
+    "reduce_stock",
+    "update_product",
+    "delete_product",
+]
+
+
+class StockMutationItem(BaseModel):
+    action: StockMutationAction = Field(
+        description=(
+            "create_product: tambah menu/barang baru; "
+            "add_stock: tambah jumlah stok barang (+qty); "
+            "reduce_stock: kurangi jumlah stok barang (-qty); "
+            "update_product: ubah stok eksak, harga jual, harga modal/HPP, min_stock, atau satuan; "
+            "delete_product: hapus menu/barang dari stok"
+        )
+    )
+    product_name: str = Field(
+        description="Nama menu atau barang yang dituju (atau nama menu baru untuk create_product)"
+    )
+    new_name: str | None = Field(
+        default=None, description="Diisi hanya jika user meminta mengganti nama produk"
+    )
+    quantity_delta: float | None = Field(
+        default=None,
+        description="Jumlah penambahan atau pengurangan stok (> 0) untuk add_stock / reduce_stock",
+    )
+    stock_qty: float | None = Field(
+        default=None,
+        description="Stok awal untuk create_product, atau angka stok baru eksak untuk update_product",
+    )
+    min_stock: float | None = Field(
+        default=None,
+        description="Batas minimum stok (>= 0) bila disebutkan user",
+    )
+    price: float | None = Field(
+        default=None,
+        description="Harga jual satuan dalam Rupiah (>= 0) bila disebutkan user",
+    )
+    cost_price: float | None = Field(
+        default=None,
+        description="Harga modal / HPP satuan dalam Rupiah (>= 0) bila disebutkan user",
+    )
+    unit: str | None = Field(
+        default=None,
+        description="Satuan barang seperti pcs, cup, porsi, bungkus, pack, pouch, botol, box, gram, kg, liter, ml, paket",
+    )
+    sku: str | None = Field(default=None, description="Kode SKU opsional bila disebutkan")
+
+
 class GudangOutput(BaseModel):
+    intent: Literal["direct_mutation", "audit_po", "info_only"] = Field(
+        description=(
+            "direct_mutation: user memerintahkan tambah menu/produk baru, tambah/kurangi/ubah stok, ubah harga, atau hapus produk; "
+            "audit_po: user meminta cek/audit stok menipis atau menyiapkan draf PO pemesanan ke supplier; "
+            "info_only: user hanya bertanya info stok (atau perintah ambigu tanpa nama produk saat produk > 1)"
+        )
+    )
     summary: str
-    needs_restock: bool
+    mutations: list[StockMutationItem] = Field(
+        default_factory=list,
+        description="Daftar aksi perubahan langsung ke tabel products saat intent == direct_mutation",
+    )
+    needs_restock: bool = False
     supplier_message_draft: str = Field(
-        description="Draf pesan pemesanan ke supplier yang siap dikirim setelah disetujui"
+        default="",
+        description="Draf pesan pemesanan ke supplier (hanya diisi saat intent == audit_po dan needs_restock == True)",
     )
     restock_items: list[RestockItemDraft] = Field(default_factory=list)
 
