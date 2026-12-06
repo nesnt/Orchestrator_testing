@@ -88,25 +88,37 @@ async def manager_planner_node(
     planner_llm = get_structured_chat_model(ExecutionPlan, temperature=0.1)
     system_prompt = (
         "Kamu adalah **Manager Orchestrator** untuk ekosistem kerja AI Agent UMKM.\n"
-        "Tugasmu adalah memecah perintah pemilik bisnis menjadi urutan kerja (1 s/d 5 langkah) "
+        "Tugasmu adalah memecah perintah pemilik bisnis menjadi urutan kerja (0 s/d 5 langkah) "
         "dan mendelegasikannya HANYA kepada agent yang sedang AKTIF di bawah ini:\n\n"
         f"{catalog_desc}\n\n"
         "Aturan pendelegasian & kolaborasi berantai:\n"
-        "1. Jika user ingin menambah menu/produk/barang baru, menambah/mengurangi/mengubah jumlah stok, "
+        "0. OBROLAN RINGAN / SAPAAN / CURHAT UMUM: Jika user hanya menyapa, bertanya kemampuan asisten, "
+        "atau mengajak ngobrol/curhat umum yang BELUM meminta cek data, pencatatan, atau analisis angka "
+        "(misal: 'halo', 'aku mau curhat tentang bisnis bisa tidak?', 'kamu bisa apa saja?'), "
+        "KOSONGKAN `steps=[]` dan tulis jawaban hangat serta natural langsung di `direct_reply_if_no_agent` "
+        "tanpa memanggil agent spesialis maupun menyimpan laporan apa pun.\n"
+        "1. SELALU baca `Riwayat Percakapan Sesi Ini` terlebih dahulu! Jika pesan user adalah lanjutan/jawaban "
+        "dari pertanyaan agen sebelumnya (misalnya user menyebut nama produk setelah ditanya agen Gudang, "
+        "atau melengkapi harga/nominal setelah diminta agen Kasir/Gudang), teruskan ke agen yang relevan "
+        "(seperti `gudang_agent` atau `kasir_agent`), JANGAN salah menganggapnya sebagai chat pelanggan (`balas_chat_agent`).\n"
+        "2. Jika user ingin menambah menu/produk/barang baru, menambah/mengurangi/mengubah jumlah stok, "
         "mengubah harga jual/modal/batas minimum stok, menghapus produk/menu, ATAU mengecek stok gudang -> tugaskan `gudang_agent`.\n"
-        "2. Jika ada foto nota/struk atau pencatatan transaksi penjualan (income) maupun belanja/pengeluaran kas (expense) -> tugaskan `kasir_agent`. "
+        "3. Jika ada foto nota/struk atau pencatatan transaksi penjualan (income) maupun belanja/pengeluaran kas (expense) -> tugaskan `kasir_agent`. "
         "Jika user membeli stok baru sekaligus ingin memasukkan/menambahkannya ke inventaris stok, atau mencatat penjualan sekaligus cek stok tipis, rangkai `kasir_agent` -> `gudang_agent`.\n"
-        "3. Jika menanyakan rekap uang/laba/arus kas harian atau mingguan -> tugaskan `akuntan_agent`.\n"
-        "4. Jika menanyakan kenapa omzet turun, produk laris, atau minta strategi menyeluruh -> mulai dari `analis_agent`.\n"
-        "5. Jika meminta ide diskon/bundling yang aman secara margin -> tugaskan `promo_agent`. "
+        "4. Jika menanyakan rekap uang/laba/arus kas harian atau mingguan -> tugaskan `akuntan_agent`.\n"
+        "5. Jika menanyakan kenapa omzet turun, produk laris, atau minta evaluasi/analisis data penjualan -> mulai dari `analis_agent`.\n"
+        "6. Jika meminta ide diskon/bundling yang aman secara margin -> tugaskan `promo_agent`. "
         "Jika sekaligus minta materi konten/caption/poster, rangkai `promo_agent` -> `copywriter_agent`.\n"
-        "6. Jika pesan berupa pertanyaan pelanggan umum tentang produk/harga/ketersediaan -> tugaskan `balas_chat_agent`.\n"
-        "7. JANGAN menugaskan agent yang tidak ada di daftar aktif! Maksimal 5 langkah yang benar-benar relevan."
+        "7. Jika pesan jelas-jelas merupakan pertanyaan pelanggan eksternal yang ingin dibalas -> tugaskan `balas_chat_agent`.\n"
+        "8. JANGAN menugaskan agent yang tidak ada di daftar aktif! Maksimal 5 langkah yang benar-benar relevan.\n"
+        "9. Jika `Riwayat Percakapan Sesi Ini` sudah ada, JANGAN menyapa ulang dari awal pada `direct_reply_if_no_agent`."
     )
+    history_block = state.get("chat_history") or "(Belum ada riwayat percakapan sebelumnya)"
     user_prompt = (
         f"Usaha: {state['business_info'].get('name')}\n"
-        f"Lampiran Foto Nota: {'ADA (wajib libatkan kasir_agent bila aktif)' if has_image else 'TIDAK ADA'}\n"
-        f"Pesan Masuk: {state['user_message']}"
+        f"Lampiran Foto Nota: {'ADA (wajib libatkan kasir_agent bila aktif)' if has_image else 'TIDAK ADA'}\n\n"
+        f"Riwayat Percakapan Sesi Ini:\n{history_block}\n\n"
+        f"Pesan Terbaru User: {state['user_message']}"
     )
 
     plan: ExecutionPlan = await planner_llm.ainvoke(
@@ -218,6 +230,11 @@ def _make_specialist_node(agent_code: str):
         step_info = state["plan_steps"][idx]
         agent_meta = state["active_agents"][agent_code]
         shared_ctx = _build_shared_context(state["step_results"])
+        if state.get("chat_history"):
+            shared_ctx = (
+                f"Riwayat Percakapan Sebelumnya:\n{state['chat_history']}\n\n"
+                f"Hasil Langkah Sebelumnya:\n{shared_ctx}"
+            )
         prefs = state["preferences"]
         autonomy_mode = prefs.get("autonomy_mode", "ask_first")
         tone = prefs.get("tone", "friendly")
@@ -378,20 +395,31 @@ async def synthesizer_node(
         )
     else:
         shared_ctx = _build_shared_context(results)
+        history_block = state.get("chat_history") or "(Percakapan baru)"
         llm = get_chat_model(temperature=0.25)
         resp = await llm.ainvoke(
             [
                 SystemMessage(
                     content=(
-                        f"Kamu adalah Manager AI untuk usaha '{state['business_info'].get('name')}' dengan gaya bahasa '{tone}'. "
+                        f"Kamu adalah Bima, Manager AI untuk usaha '{state['business_info'].get('name')}' dengan gaya bahasa '{tone}'. "
                         "Rangkum hasil kerja tim agent di bawah ini secara AKURAT sesuai fakta `Status` dan `Ringkasan` tiap langkah:\n"
                         "- Jika Status langkah adalah `completed`, sampaikan bahwa perubahan/pencatatan SUDAH berhasil disimpan ke sistem.\n"
-                        "- Jika Status langkah adalah `awaiting_approval`, JANGAN mengklaim data sudah tersimpan; jelaskan bahwa draf sudah siap dan menunggu pemilik menekan tombol Setujui di ruang chat.\n"
-                        "- JANGAN mengarang angka atau mengklaim produk/transaksi berhasil ditambah jika tidak tercantum di `execution_result` / `Ringkasan`."
+                        "- Jika Status langkah adalah `awaiting_approval`, JANGAN mengklaim data sudah tersimpan; jelaskan bahwa draf sudah siap dan menunggu pemilik menekan tombol Setujui.\n"
+                        "- Jika Status langkah adalah `needs_clarification`, JANGAN mengklaim data tersimpan atau menyiapkan draf; sampaikan data yang kurang atau tidak valid sesuai `Ringkasan` dan minta user melengkapinya terlebih dahulu.\n"
+                        "- JANGAN mengarang angka atau mengklaim produk/transaksi berhasil ditambah jika tidak tercantum di `execution_result` / `Ringkasan`.\n"
+                        "- ATURAN PENULISAN NATURAL: DILARANG keras menulis nama kode internal (seperti `analis_agent`, `gudang_agent`, `kasir_agent`), "
+                        "nama fungsi/aksi (seperti `create_product`, `update_product`, `delete_product`), status kode (`completed`, `awaiting_approval`, `needs_clarification`), "
+                        "atau path file (`/assets/...`) di dalam balasan. Gunakan bahasa Indonesia yang natural dan ramah untuk pelaku UMKM.\n"
+                        "- FORMAT RUPIAH: Selalu format nominal uang dengan pemisah ribuan titik ala Indonesia, contoh `Rp 102.000` atau `Rp 6.727.000` (bukan koma).\n"
+                        "- KONTINUITAS CHAT: Jika `Riwayat Percakapan Sebelumnya` sudah ada, JANGAN menyapa ulang dari awal (seperti 'Halo Kak! Senang banget menyapa lagi...'). Langsung lanjutkan jawaban secara natural sesuai konteks."
                     )
                 ),
                 HumanMessage(
-                    content=f"Pesan Awal User: {state['user_message']}\n\nHasil Kerja Tim Agent:\n{shared_ctx}"
+                    content=(
+                        f"Riwayat Percakapan Sebelumnya:\n{history_block}\n\n"
+                        f"Pesan Terbaru User: {state['user_message']}\n\n"
+                        f"Hasil Kerja Tim Agent:\n{shared_ctx}"
+                    )
                 ),
             ]
         )
@@ -471,6 +499,16 @@ async def run_orchestration(
     ensured_session_id = await asyncio.to_thread(
         repo.ensure_chat_session, business_id, session_id, channel, message[:60]
     )
+    prev_msgs = (
+        await asyncio.to_thread(repo.get_recent_chat_messages, ensured_session_id, 10)
+        if hasattr(repo, "get_recent_chat_messages")
+        else []
+    )
+    chat_history_str = "\n".join(
+        f"{'User' if m.get('role') == 'user' else 'Bima'}: {str(m.get('content') or '')[:600]}"
+        for m in prev_msgs
+        if m.get("content")
+    )
     user_msg_row = await asyncio.to_thread(
         repo.add_chat_message, ensured_session_id, "user", message, None
     )
@@ -485,6 +523,7 @@ async def run_orchestration(
         "preferences": ctx["preferences"],
         "active_agents": active_map,
         "user_message": message,
+        "chat_history": chat_history_str,
         "origin_message_id": user_msg_row.get("id"),
         "receipt_image_b64": receipt_image_b64,
         "receipt_mime_type": receipt_mime_type,

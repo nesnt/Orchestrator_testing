@@ -2,23 +2,39 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import PlainTextResponse
 
 from be_orchestrator.agents.llm import LLMConfigError
 from be_orchestrator.agents.specialists import resolve_task_approval
-from be_orchestrator.api.deps import get_repo
+from be_orchestrator.api.deps import get_repo, get_service_repo
+from be_orchestrator.config import get_settings
 from be_orchestrator.db.supabase_client import BusinessRepository
+from be_orchestrator.integrations.whatsapp import (
+    IncomingWaMessage,
+    download_media_as_base64,
+    format_reply_for_whatsapp,
+    normalize_phone_number,
+    parse_incoming_webhook,
+    send_wa_image,
+    send_wa_text,
+)
 from be_orchestrator.orchestrator.graph import run_orchestration
 from be_orchestrator.schemas import (
     Event3D,
     OrchestrateRequest,
     OrchestrateResponse,
+    ReportScheduleRequest,
     TaskDecisionRequest,
     ToggleAgentRequest,
     UpdatePreferencesRequest,
+    WhatsAppConnectRequest,
+    WhatsAppTestRequest,
 )
 from be_orchestrator.ws.event_bus import event_bus
 
@@ -56,13 +72,14 @@ async def toggle_agent(
     repo: BusinessRepository = Depends(get_repo),
 ) -> dict[str, Any]:
     try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
         updated = await asyncio.to_thread(
-            repo.toggle_business_agent, business_id, agent_code, body.is_active
+            repo.toggle_business_agent, resolved_id, agent_code, body.is_active
         )
         await event_bus.emit(
             Event3D(
                 run_id="catalog",
-                business_id=business_id,
+                business_id=resolved_id,
                 type="agent.state_changed",
                 agent_code=agent_code,
                 agent_id=updated["id"],
@@ -78,17 +95,42 @@ async def toggle_agent(
 
 @router.patch(
     "/businesses/{business_id}/preferences",
-    summary="Ubah mode otonomi (ask_first / allow_all) & gaya bahasa (tone)",
+    summary="Ubah mode otonomi, gaya bahasa, dan jam kerja agent",
 )
 async def update_preferences(
     business_id: str,
     body: UpdatePreferencesRequest,
     repo: BusinessRepository = Depends(get_repo),
 ) -> dict[str, Any]:
+    resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
     updated = await asyncio.to_thread(
-        repo.update_preferences, business_id, body.autonomy_mode, body.tone
+        repo.update_preferences,
+        resolved_id,
+        body.autonomy_mode,
+        body.tone,
+        body.work_start,
+        body.work_end,
     )
-    return {"business_id": business_id, "preferences": updated}
+    return {"business_id": resolved_id, "preferences": updated}
+
+
+@router.put(
+    "/businesses/{business_id}/report-schedule",
+    summary="Atur jadwal laporan harian usaha",
+)
+async def upsert_report_schedule(
+    business_id: str,
+    body: ReportScheduleRequest,
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+    schedule = await asyncio.to_thread(
+        repo.upsert_report_schedule,
+        resolved_id,
+        body.is_active,
+        body.send_time,
+    )
+    return {"business_id": resolved_id, "report_schedule": schedule}
 
 
 @router.post(
@@ -294,3 +336,287 @@ async def simulate_3d_choreography(
         )
     )
     return {"run_id": run_id, "steps_simulated": emitted}
+
+
+# ============================================================================
+# CENTRALIZED WHATSAPP BOT ADMIN ROUTES & WEBHOOK
+# ============================================================================
+@router.get(
+    "/businesses/{business_id}/whatsapp",
+    summary="Ambil status koneksi WhatsApp bisnis",
+)
+async def get_whatsapp_status(
+    business_id: str,
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    conn = await asyncio.to_thread(repo.get_whatsapp_connection, resolved_id)
+    settings = get_settings()
+    return {
+        "business_id": resolved_id,
+        "connection": conn,
+        "bot_number": settings.wa_bot_number or None,
+        "provider": settings.wa_provider,
+    }
+
+
+@router.post(
+    "/businesses/{business_id}/whatsapp/connect",
+    summary="Tautkan nomor WA pemilik & kirim sapaan pertama dari Bot Admin",
+)
+async def connect_whatsapp_bot(
+    business_id: str,
+    body: WhatsAppConnectRequest,
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+        normalized_phone = normalize_phone_number(body.phone_number)
+        ctx = await asyncio.to_thread(repo.get_business_context, resolved_id)
+        biz_name = ctx["business"].get("name") or "UMKM Anda"
+        settings = get_settings()
+        provider = body.provider or settings.wa_provider or "fonnte"
+
+        await asyncio.to_thread(
+            repo.upsert_whatsapp_connection,
+            resolved_id,
+            normalized_phone,
+            provider,
+            "pending",
+        )
+
+        greeting = (
+            f"Halo pemilik *{biz_name}*! Saya *Bima*, Manager AI dari Nova.\n\n"
+            "Nomor WhatsApp Anda sekarang sudah terhubung sebagai akses alternatif Command Center. "
+            "Anda bisa langsung membalas chat ini untuk:\n"
+            "• Mencatat transaksi atau kirim foto nota\n"
+            "• Mengecek atau mengubah stok barang\n"
+            "• Meminta laporan & ide promo\n"
+            "• Membalas *SETUJU* / *TOLAK* untuk persetujuan tugas"
+        )
+        delivery = await send_wa_text(normalized_phone, greeting)
+
+        final_status = "connected" if (delivery.get("sent") or delivery.get("simulated")) else "error"
+        conn = await asyncio.to_thread(
+            repo.upsert_whatsapp_connection,
+            resolved_id,
+            normalized_phone,
+            provider,
+            final_status,
+        )
+        return {
+            "business_id": resolved_id,
+            "connection": conn,
+            "delivery": delivery,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post(
+    "/businesses/{business_id}/whatsapp/test",
+    summary="Kirim pesan tes dari Bot Admin ke nomor WA terdaftar",
+)
+async def test_whatsapp_bot(
+    business_id: str,
+    body: WhatsAppTestRequest | None = None,
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+    conn = await asyncio.to_thread(repo.get_whatsapp_connection, resolved_id)
+    if not conn or conn.get("status") == "disconnected":
+        raise HTTPException(
+            status_code=404,
+            detail="Belum ada nomor WhatsApp yang terhubung untuk bisnis ini.",
+        )
+    test_msg = (
+        (body.message if body and body.message else None)
+        or "Tes koneksi berhasil! Bot Admin Nova siap menerima perintah Anda dari WhatsApp."
+    )
+    delivery = await send_wa_text(conn["phone_number"], test_msg)
+    return {"business_id": resolved_id, "phone_number": conn["phone_number"], "delivery": delivery}
+
+
+@router.delete(
+    "/businesses/{business_id}/whatsapp/disconnect",
+    summary="Putuskan koneksi Bot WhatsApp untuk bisnis ini",
+)
+async def disconnect_whatsapp_bot(
+    business_id: str,
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+    result = await asyncio.to_thread(repo.disconnect_whatsapp, resolved_id)
+    return {"business_id": resolved_id, "connection": result}
+
+
+async def process_incoming_whatsapp_message(
+    incoming: IncomingWaMessage,
+    repo: BusinessRepository,
+) -> None:
+    """Background handler for incoming WA messages from the platform gateway."""
+    try:
+        sender_phone = normalize_phone_number(incoming.sender_phone)
+    except ValueError:
+        return
+
+    match = await asyncio.to_thread(repo.get_business_by_wa_phone, sender_phone)
+    if not match:
+        await send_wa_text(
+            sender_phone,
+            "Nomor WhatsApp ini belum terhubung ke bisnis mana pun. "
+            "Silakan daftarkan nomor Anda di menu *Settings → Bot WhatsApp* pada dashboard web terlebih dahulu.",
+        )
+        return
+
+    business_id = match["business_id"]
+    text = (incoming.text or "").strip()
+
+    # Fast-path HITL approval via WhatsApp reply (explicit keywords only, fresh < 24h)
+    tokens = text.split(maxsplit=1)
+    first_word = tokens[0].upper() if tokens else ""
+    extra_note = tokens[1].strip() if len(tokens) > 1 else ""
+    approve_words = {"SETUJU", "APPROVE"}
+    reject_words = {"TOLAK", "BATAL", "REJECT"}
+
+    if (text.upper() in approve_words) or (first_word in reject_words):
+        pending_tasks = await asyncio.to_thread(
+            repo.list_business_tasks, business_id, "awaiting_approval", 5
+        )
+        fresh_task: dict[str, Any] | None = None
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+        for pt in pending_tasks:
+            raw_ts = pt.get("created_at")
+            if not raw_ts:
+                fresh_task = pt
+                break
+            try:
+                parsed_ts = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                if parsed_ts >= cutoff:
+                    fresh_task = pt
+                    break
+            except ValueError:
+                fresh_task = pt
+                break
+
+        if fresh_task:
+            decision = "approve" if text.upper() in approve_words else "reject"
+            note_str = (
+                f"{extra_note} (via WhatsApp {sender_phone})"
+                if extra_note
+                else f"Dikonfirmasi via WhatsApp ({sender_phone})"
+            )
+            resolved = await resolve_task_approval(
+                task_id=fresh_task["id"],
+                decision=decision,
+                note=note_str,
+                repo=repo,
+            )
+            summary_txt = format_reply_for_whatsapp(
+                str(resolved.get("result_summary") or f"Tugas berhasil di-{decision}.")
+            )
+            await send_wa_text(sender_phone, summary_txt)
+            return
+
+    if not text and not incoming.media_url:
+        return
+
+    img_b64: str | None = None
+    mime_type = incoming.mime_type or "image/jpeg"
+    if incoming.media_url:
+        try:
+            img_b64, mime_type = await download_media_as_base64(incoming.media_url)
+        except Exception:
+            img_b64 = None
+
+    effective_message = text or "Tolong catat transaksi dari foto nota ini."
+    session_id = await asyncio.to_thread(repo.get_or_create_whatsapp_session, business_id)
+
+    try:
+        orch_res = await run_orchestration(
+            business_id=business_id,
+            message=effective_message,
+            repo=repo,
+            session_id=session_id,
+            channel="whatsapp",
+            receipt_image_b64=img_b64,
+            receipt_mime_type=mime_type,
+        )
+    except Exception as exc:
+        await send_wa_text(
+            sender_phone,
+            f"Maaf, terjadi kendala saat memproses perintah Anda: {exc}",
+        )
+        return
+
+    reply_text = format_reply_for_whatsapp(orch_res.final_reply)
+    if orch_res.pending_approvals:
+        reply_text += "\n\nBalas *SETUJU* untuk menjalankan atau *TOLAK* untuk membatalkan."
+
+    await send_wa_text(sender_phone, reply_text)
+
+    # Send generated raster poster image if any step produced one
+    settings = get_settings()
+    pub_base = (settings.backend_public_url or f"http://localhost:{settings.port}").rstrip("/")
+    assets_dir = Path("generated_assets")
+    for st in orch_res.steps:
+        poster = (st.data or {}).get("poster")
+        if isinstance(poster, dict):
+            wa_rel = poster.get("wa_url") or poster.get("url")
+            wa_fname = poster.get("wa_file_name") or poster.get("file_name")
+            if wa_rel and not str(wa_rel).lower().endswith(".svg"):
+                local_file = (assets_dir / str(wa_fname)) if wa_fname else None
+                full_url = f"{pub_base}{wa_rel}"
+                await send_wa_image(
+                    sender_phone,
+                    full_url,
+                    caption="Desain poster promosi Anda",
+                    file_path=local_file,
+                )
+
+
+@router.get(
+    "/webhooks/whatsapp",
+    summary="Endpoint verifikasi webhook Meta Cloud API (hub.challenge)",
+)
+async def whatsapp_webhook_verify(
+    hub_mode: str | None = Query(default=None, alias="hub.mode"),
+    hub_verify_token: str | None = Query(default=None, alias="hub.verify_token"),
+    hub_challenge: str | None = Query(default=None, alias="hub.challenge"),
+) -> PlainTextResponse:
+    settings = get_settings()
+    expected = (settings.wa_webhook_secret or "").strip()
+    if hub_mode == "subscribe" and hub_challenge is not None:
+        if not expected or hub_verify_token == expected:
+            return PlainTextResponse(content=hub_challenge)
+    raise HTTPException(status_code=403, detail="Webhook verification failed.")
+
+
+@router.post(
+    "/webhooks/whatsapp",
+    summary="Webhook terpusat penerima pesan WhatsApp dari gateway platform",
+)
+async def whatsapp_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_webhook_secret: str | None = Header(default=None),
+    secret: str | None = Query(default=None),
+    repo: BusinessRepository = Depends(get_service_repo),
+) -> dict[str, Any]:
+    settings = get_settings()
+    expected_secret = (settings.wa_webhook_secret or "").strip()
+    if expected_secret:
+        provided = (x_webhook_secret or secret or "").strip()
+        if provided != expected_secret:
+            raise HTTPException(status_code=401, detail="Invalid WhatsApp webhook secret.")
+
+    payload = await request.json()
+    incoming = parse_incoming_webhook(settings.wa_provider, payload)
+    if incoming.is_from_me or incoming.is_group or not incoming.sender_phone:
+        return {"status": "ignored"}
+
+    background_tasks.add_task(process_incoming_whatsapp_message, incoming, repo)
+    return {"status": "accepted"}

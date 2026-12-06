@@ -97,6 +97,54 @@ class FakeBusinessRepo:
         self.messages.append(row)
         return row
 
+    def get_recent_chat_messages(
+        self, session_id: str, limit: int = 12
+    ) -> list[dict[str, Any]]:
+        matched = [m for m in self.messages if m.get("session_id") == session_id]
+        return matched[-limit:]
+
+    def get_whatsapp_connection(self, business_id: str) -> dict[str, Any] | None:
+        return getattr(self, "_wa_conn", None)
+
+    def upsert_whatsapp_connection(
+        self,
+        business_id: str,
+        phone_number: str,
+        provider: str = "fonnte",
+        status: str = "pending",
+    ) -> dict[str, Any]:
+        self._wa_conn = {
+            "business_id": business_id,
+            "phone_number": phone_number,
+            "provider": provider,
+            "status": status,
+            "connected_at": "2026-12-04T16:00:00Z" if status == "connected" else None,
+        }
+        return self._wa_conn
+
+    def get_business_by_wa_phone(self, phone_number: str) -> dict[str, Any] | None:
+        conn = getattr(self, "_wa_conn", None)
+        if conn and conn.get("phone_number") == phone_number and conn.get("status") in {"connected", "pending"}:
+            return {**conn, "business": {"id": self.business_id, "name": "Kedai Kopi Senja"}}
+        return None
+
+    def disconnect_whatsapp(self, business_id: str) -> dict[str, Any]:
+        if getattr(self, "_wa_conn", None):
+            self._wa_conn["status"] = "disconnected"
+        return getattr(self, "_wa_conn", {"business_id": business_id, "status": "disconnected"})
+
+    def get_or_create_whatsapp_session(self, business_id: str) -> str:
+        return "sess_wa_001"
+
+    def get_report_schedule(self, business_id: str) -> dict[str, Any] | None:
+        return getattr(self, "_rep_sched", None)
+
+    def upsert_report_schedule(
+        self, business_id: str, is_active: bool, send_time: str | None = None
+    ) -> dict[str, Any]:
+        self._rep_sched = {"business_id": business_id, "is_active": is_active, "send_time": send_time or "20:00"}
+        return self._rep_sched
+
     def get_products(self, business_id: str) -> list[dict[str, Any]]:
         return list(self.products)
 
@@ -425,5 +473,233 @@ def test_direct_menu_creation_and_stock_addition_allow_all() -> None:
         assert body["pending_approvals"] == []
         assert any(p["name"] == "Sour Bread" and p["stock_qty"] == 3 and p["price"] == 5000 for p in fake_repo.products)
         assert fake_repo.products[0]["stock_qty"] == 53
+
+    app.dependency_overrides.clear()
+
+
+def test_incomplete_stock_and_unmatched_add_stock_return_needs_clarification() -> None:
+    fake_repo = FakeBusinessRepo()
+    app.dependency_overrides[get_repo] = lambda: fake_repo
+
+    fake_plan = ExecutionPlan(
+        goal_summary="Tambahkan stok Kue Pangsit",
+        steps=[
+            PlannedStep(
+                step_number=1,
+                agent_code="gudang_agent",
+                task_title="Tambah stok Kue Pangsit",
+                instruction="Tambahkan stok baru Kue Pangsit",
+                reason="Permintaan inventaris",
+            )
+        ],
+    )
+
+    # Case 1: LLM memilih add_stock untuk barang baru yang belum ada & tanpa harga/min_stock
+    fake_gudang = GudangOutput(
+        intent="direct_mutation",
+        summary="Menambah Kue Pangsit",
+        needs_restock=False,
+        mutations=[
+            StockMutationItem(
+                action="add_stock",
+                product_name="Kue Pangsit",
+                quantity_delta=10,
+            )
+        ],
+    )
+
+    def fake_structured_factory(schema_cls: Any, temperature: float = 0.1) -> Any:
+        mock_runner = MagicMock()
+        if schema_cls is ExecutionPlan:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_plan)
+        elif schema_cls is GudangOutput:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_gudang)
+        return mock_runner
+
+    class FakeChatLLM:
+        async def ainvoke(self, messages: Any) -> Any:
+            resp = MagicMock()
+            resp.content = "Mohon lengkapi harga jual dan batas minimum stok untuk Kue Pangsit terlebih dahulu."
+            return resp
+
+    client = TestClient(app)
+    initial_count = len(fake_repo.products)
+    with (
+        patch("be_orchestrator.orchestrator.graph.get_chat_model", return_value=FakeChatLLM()),
+        patch("be_orchestrator.orchestrator.graph.get_structured_chat_model", side_effect=fake_structured_factory),
+        patch("be_orchestrator.agents.specialists.get_structured_chat_model", side_effect=fake_structured_factory),
+    ):
+        res = client.post(
+            "/api/v1/orchestrate",
+            json={
+                "business_id": fake_repo.business_id,
+                "message": "tambahkan stok baru kue pangsit 10",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        step = body["steps"][0]
+        assert step["status"] == "needs_clarification"
+        assert step["requires_approval"] is False
+        assert body["pending_approvals"] == []
+        assert len(fake_repo.products) == initial_count
+        form = step["data"]["clarification_form"]
+        assert form["kind"] == "stok"
+        assert form["action"] == "create_product"
+        assert form["prefill"]["product_name"] == "Kue Pangsit"
+        assert form["prefill"]["stock_qty"] == 10
+
+    app.dependency_overrides.clear()
+
+
+def test_invalid_transaction_blocks_approval_and_returns_clarification_form() -> None:
+    fake_repo = FakeBusinessRepo()
+    app.dependency_overrides[get_repo] = lambda: fake_repo
+
+    fake_plan = ExecutionPlan(
+        goal_summary="Catat pengeluaran",
+        steps=[
+            PlannedStep(
+                step_number=1,
+                agent_code="kasir_agent",
+                task_title="Catat pengeluaran",
+                instruction="Catat pengeluaran",
+                reason="Transaksi kas",
+            )
+        ],
+    )
+
+    fake_kasir = KasirExtraction(
+        transaction_type="expense",
+        category_name="Operasional",
+        total_amount=5_000_000_000,  # > 1 miliar -> ditolak!
+        description="Beli gedung",
+        transaction_date="1945-08-17",  # di luar batas 5 tahun -> ditolak!
+    )
+
+    def fake_structured_factory(schema_cls: Any, temperature: float = 0.1) -> Any:
+        mock_runner = MagicMock()
+        if schema_cls is ExecutionPlan:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_plan)
+        return mock_runner
+
+    class FakeChatLLM:
+        async def ainvoke(self, messages: Any) -> Any:
+            resp = MagicMock()
+            resp.content = "Nominal melebihi batas Rp 1 miliar dan tanggal di luar rentang yang diizinkan."
+            return resp
+
+    client = TestClient(app)
+    with (
+        patch("be_orchestrator.orchestrator.graph.get_chat_model", return_value=FakeChatLLM()),
+        patch("be_orchestrator.orchestrator.graph.get_structured_chat_model", side_effect=fake_structured_factory),
+        patch("be_orchestrator.agents.specialists.extract_receipt_multimodal", return_value=fake_kasir),
+    ):
+        res = client.post(
+            "/api/v1/orchestrate",
+            json={
+                "business_id": fake_repo.business_id,
+                "message": "catat pengeluaran 5 miliar tahun 1945",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        step = body["steps"][0]
+        assert step["status"] == "needs_clarification"
+        assert step["requires_approval"] is False
+        assert body["pending_approvals"] == []
+        assert step["data"]["clarification_form"]["kind"] == "keuangan"
+        assert len(step["data"]["clarification_form"]["errors"]) == 2
+
+    app.dependency_overrides.clear()
+
+
+
+def test_whatsapp_connect_test_disconnect_and_webhook_flow() -> None:
+    from be_orchestrator.api.deps import get_service_repo
+    from be_orchestrator.integrations.whatsapp import (
+        format_reply_for_whatsapp,
+        normalize_phone_number,
+        parse_incoming_webhook,
+        send_wa_image,
+    )
+    import asyncio
+
+    assert normalize_phone_number("0812-3456-7890") == "6281234567890"
+    assert format_reply_for_whatsapp("### Judul\nTotal **Rp 50.000**") == "Judul\nTotal *Rp 50.000*"
+
+    svg_res = asyncio.run(send_wa_image("081234567890", "https://example.com/poster.svg"))
+    assert svg_res["skipped"] is True
+
+    parsed = parse_incoming_webhook("fonnte", {"sender": "081234567890", "message": "Halo Bima"})
+    assert parsed.sender_phone == "081234567890"
+    assert parsed.text == "Halo Bima"
+    assert parsed.is_from_me is False
+
+    meta_parsed = parse_incoming_webhook(
+        "meta_cloud",
+        {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "messages": [
+                                    {
+                                        "from": "6281234567890",
+                                        "image": {"id": "media_123", "caption": "Nota belanja", "mime_type": "image/jpeg"},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        },
+    )
+    assert meta_parsed.media_url == "meta_media:media_123"
+    assert meta_parsed.text == "Nota belanja"
+
+    ignored_group = parse_incoming_webhook("fonnte", {"sender": "12345@g.us", "message": "Hi"})
+    assert ignored_group.is_group is True
+
+    fake_repo = FakeBusinessRepo()
+    app.dependency_overrides[get_repo] = lambda: fake_repo
+    app.dependency_overrides[get_service_repo] = lambda: fake_repo
+    client = TestClient(app)
+
+    res_verify = client.get(
+        "/api/v1/webhooks/whatsapp?hub.mode=subscribe&hub.challenge=challenge_xyz"
+    )
+    assert res_verify.status_code == 200
+    assert res_verify.text == "challenge_xyz"
+
+    res_conn = client.post(
+        f"/api/v1/businesses/{fake_repo.business_id}/whatsapp/connect",
+        json={"phone_number": "081234567890"},
+    )
+    assert res_conn.status_code == 200
+    body_conn = res_conn.json()
+    assert body_conn["connection"]["phone_number"] == "6281234567890"
+    assert body_conn["connection"]["status"] == "connected"
+
+    res_test = client.post(
+        f"/api/v1/businesses/{fake_repo.business_id}/whatsapp/test",
+        json={"message": "Tes WA"},
+    )
+    assert res_test.status_code == 200
+
+    res_wh_ignore = client.post(
+        "/api/v1/webhooks/whatsapp",
+        json={"sender": "6281234567890", "message": "self", "fromMe": True},
+    )
+    assert res_wh_ignore.status_code == 200
+    assert res_wh_ignore.json()["status"] == "ignored"
+
+    res_disc = client.delete(
+        f"/api/v1/businesses/{fake_repo.business_id}/whatsapp/disconnect"
+    )
+    assert res_disc.status_code == 200
+    assert res_disc.json()["connection"]["status"] == "disconnected"
 
     app.dependency_overrides.clear()

@@ -258,6 +258,8 @@ class BusinessRepository:
         return {
             "business": business,
             "preferences": preferences,
+            "whatsapp_connection": self.get_whatsapp_connection(business_id),
+            "report_schedule": self.get_report_schedule(business_id),
             "agents": catalog,
             "active_agents": [a for a in catalog if a["is_active"] and a["is_available"]],
         }
@@ -302,12 +304,18 @@ class BusinessRepository:
         business_id: str,
         autonomy_mode: str | None = None,
         tone: str | None = None,
+        work_start: str | None = None,
+        work_end: str | None = None,
     ) -> dict[str, Any]:
         updates: dict[str, Any] = {}
         if autonomy_mode is not None:
             updates["autonomy_mode"] = autonomy_mode
         if tone is not None:
             updates["tone"] = tone
+        if work_start is not None:
+            updates["work_start"] = work_start
+        if work_end is not None:
+            updates["work_end"] = work_end
         if not updates:
             return {}
         res = (
@@ -317,6 +325,153 @@ class BusinessRepository:
             .execute()
         )
         return res.data[0] if res.data else updates
+
+    def get_report_schedule(self, business_id: str) -> dict[str, Any] | None:
+        res = (
+            self.db.table("report_schedules")
+            .select("id, business_id, is_active, send_time")
+            .eq("business_id", business_id)
+            .limit(1)
+            .execute()
+        )
+        return res.data[0] if res.data else None
+
+    def upsert_report_schedule(
+        self,
+        business_id: str,
+        is_active: bool,
+        send_time: str | None = None,
+    ) -> dict[str, Any]:
+        existing = self.get_report_schedule(business_id)
+        resolved_time = send_time or (existing.get("send_time") if existing else None) or "20:00"
+        if existing:
+            res = (
+                self.db.table("report_schedules")
+                .update({"is_active": is_active, "send_time": resolved_time})
+                .eq("id", existing["id"])
+                .execute()
+            )
+            return res.data[0] if res.data else {"is_active": is_active, "send_time": resolved_time}
+        res = (
+            self.db.table("report_schedules")
+            .insert({"business_id": business_id, "is_active": is_active, "send_time": resolved_time})
+            .execute()
+        )
+        return res.data[0] if res.data else {"is_active": is_active, "send_time": resolved_time}
+
+    # ------------------------------------------------------------------
+    # Centralized WhatsApp Bot Connections
+    # ------------------------------------------------------------------
+    def get_whatsapp_connection(self, business_id: str) -> dict[str, Any] | None:
+        res = (
+            self.db.table("whatsapp_connections")
+            .select("business_id, phone_number, provider, status, connected_at, last_checked_at, updated_at")
+            .eq("business_id", business_id)
+            .limit(1)
+            .execute()
+        )
+        return res.data[0] if res.data else None
+
+    def upsert_whatsapp_connection(
+        self,
+        business_id: str,
+        phone_number: str,
+        provider: str = "fonnte",
+        status: str = "pending",
+    ) -> dict[str, Any]:
+        # Guard: 1 active phone_number can only belong to 1 connected business
+        conflict = (
+            self.db.table("whatsapp_connections")
+            .select("business_id, status")
+            .eq("phone_number", phone_number)
+            .neq("business_id", business_id)
+            .in_("status", ["connected", "pending"])
+            .limit(1)
+            .execute()
+        )
+        if conflict.data:
+            raise ValueError(
+                f"Nomor WhatsApp {phone_number} sudah terhubung ke bisnis lain."
+            )
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        allowed_db_provider = provider if provider in {"fonnte", "meta_cloud", "twilio"} else "fonnte"
+        payload: dict[str, Any] = {
+            "business_id": business_id,
+            "phone_number": phone_number,
+            "provider": allowed_db_provider,
+            "status": status,
+            "last_checked_at": now_iso,
+            "updated_at": now_iso,
+        }
+        if status == "connected":
+            payload["connected_at"] = now_iso
+
+        res = (
+            self.db.table("whatsapp_connections")
+            .upsert(payload, on_conflict="business_id")
+            .execute()
+        )
+        return res.data[0] if res.data else payload
+
+    def get_business_by_wa_phone(self, phone_number: str) -> dict[str, Any] | None:
+        candidates = [phone_number]
+        if phone_number.startswith("62") and len(phone_number) > 4:
+            candidates.append("0" + phone_number[2:])
+        elif phone_number.startswith("0") and len(phone_number) > 3:
+            candidates.append("62" + phone_number[1:])
+
+        conn_res = (
+            self.db.table("whatsapp_connections")
+            .select("business_id, phone_number, provider, status")
+            .in_("phone_number", candidates)
+            .in_("status", ["connected", "pending"])
+            .limit(1)
+            .execute()
+        )
+        if not conn_res.data:
+            return None
+        conn = conn_res.data[0]
+        biz_res = (
+            self.db.table("businesses")
+            .select("id, name, phone, city")
+            .eq("id", conn["business_id"])
+            .limit(1)
+            .execute()
+        )
+        if not biz_res.data:
+            return None
+        return {**conn, "business": biz_res.data[0]}
+
+    def disconnect_whatsapp(self, business_id: str) -> dict[str, Any]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        res = (
+            self.db.table("whatsapp_connections")
+            .update({"status": "disconnected", "updated_at": now_iso})
+            .eq("business_id", business_id)
+            .execute()
+        )
+        return res.data[0] if res.data else {"business_id": business_id, "status": "disconnected"}
+
+    def get_or_create_whatsapp_session(self, business_id: str) -> str:
+        cutoff_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        existing = (
+            self.db.table("chat_sessions")
+            .select("id, created_at")
+            .eq("business_id", business_id)
+            .eq("channel", "whatsapp")
+            .gte("created_at", cutoff_24h)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            return existing.data[0]["id"]
+        wib_now = datetime.now(timezone(timedelta(hours=7)))
+        session_title = f"WhatsApp · {wib_now.strftime('%d %b %Y')}"
+        return self.ensure_chat_session(
+            business_id, None, "whatsapp", session_title
+        )
 
     # ------------------------------------------------------------------
     # Live 3D Status & Agent Tasks (terhubung ke Supabase Realtime!)
@@ -506,6 +661,23 @@ class BusinessRepository:
             .execute()
         )
         return res.data[0]
+
+    def get_recent_chat_messages(
+        self,
+        session_id: str,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        res = (
+            self.db.table("chat_messages")
+            .select("id, role, content, created_at")
+            .eq("session_id", session_id)
+            .order("created_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        rows = list(res.data or [])
+        rows.reverse()
+        return rows
 
     # ------------------------------------------------------------------
     # Business Data: Products, Transactions, Generated Content

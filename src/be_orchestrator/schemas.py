@@ -271,8 +271,24 @@ class ToggleAgentRequest(BaseModel):
 class UpdatePreferencesRequest(BaseModel):
     autonomy_mode: Literal["ask_first", "allow_all"] | None = None
     tone: Literal["casual", "formal", "friendly"] | None = None
+    work_start: str | None = None
+    work_end: str | None = None
 
 
 class TaskDecisionRequest(BaseModel):
     decision: Literal["approve", "reject"]
     note: str | None = None
+
+
+class WhatsAppConnectRequest(BaseModel):
+    phone_number: str = Field(min_length=8, max_length=20)
+    provider: Literal["fonnte", "meta_cloud", "twilio", "waha"] | None = None
+
+
+class WhatsAppTestRequest(BaseModel):
+    message: str | None = None
+
+
+class ReportScheduleRequest(BaseModel):
+    is_active: bool
+    send_time: str | None = None

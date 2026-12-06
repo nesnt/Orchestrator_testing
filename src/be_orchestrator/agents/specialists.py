@@ -21,9 +21,58 @@ from be_orchestrator.schemas import (
     GudangOutput,
     PromoOutput,
 )
+from be_orchestrator.validators import (
+    _match_existing_product,
+    format_validation_warning,
+    validate_stock_mutations,
+    validate_transaction_input,
+)
 from be_orchestrator.ws.event_bus import event_bus
 
 ASSETS_DIR = Path("generated_assets")
+
+
+_ACTION_LABELS = {
+    "create_product": "tambah produk baru",
+    "add_stock": "penambahan stok",
+    "reduce_stock": "pengurangan stok",
+    "update_product": "perubahan data produk",
+    "delete_product": "hapus produk",
+    "adjust_stock": "penyesuaian stok",
+    "update_stock": "perubahan stok",
+    "set_stock": "atur ulang stok",
+}
+
+_TXN_TYPE_LABELS = {
+    "income": "pemasukan",
+    "expense": "pengeluaran",
+}
+
+
+def _human_action_label(action: str | None) -> str:
+    return _ACTION_LABELS.get((action or "").lower(), "perubahan stok")
+
+
+def _format_draft_mutations_desc(mutations: list[Any]) -> str:
+    if len(mutations) > 3:
+        actions = {getattr(m, "action", "") for m in mutations}
+        if actions == {"delete_product"}:
+            return f"hapus {len(mutations)} produk dari daftar stok"
+        if actions == {"create_product"}:
+            return f"tambah {len(mutations)} produk baru ke daftar stok"
+        return f"perubahan pada {len(mutations)} produk di daftar stok"
+    return ", ".join(
+        f"{_human_action_label(getattr(m, 'action', None))} '{getattr(m, 'product_name', '')}'"
+        for m in mutations
+    )
+
+
+def _human_txn_label(txn_type: str | None) -> str:
+    return _TXN_TYPE_LABELS.get((txn_type or "").lower(), "transaksi")
+
+
+def _fmt_rp(val: float | int | None) -> str:
+    return f"Rp {float(val or 0):,.0f}".replace(",", ".")
 
 
 def _format_products_for_prompt(products: list[dict[str, Any]]) -> str:
@@ -38,7 +87,7 @@ def _format_products_for_prompt(products: list[dict[str, Any]]) -> str:
         low_flag = " [STOK MENIPIS!]" if p.get("is_low_stock") else ""
         lines.append(
             f"- {p['name']} (SKU: {p.get('sku') or '-'}, Satuan: {p.get('unit') or 'pcs'}): "
-            f"Jual Rp{price:,.0f} | Modal Rp{cost:,.0f} | Stok: {stock} (Min: {min_s}){low_flag}"
+            f"Jual {_fmt_rp(price)} | Modal {_fmt_rp(cost)} | Stok: {stock} (Min: {min_s}){low_flag}"
         )
     return "\n".join(lines)
 
@@ -85,7 +134,7 @@ def _format_transactions_summary(transactions: list[dict[str, Any]]) -> dict[str
         cat_name = cat_obj.get("name") if isinstance(cat_obj, dict) else "-"
         lines.append(
             f"- [{t.get('transaction_date')}] {str(t.get('type')).upper()} ({cat_name}): "
-            f"Rp{float(t.get('amount') or 0):,.0f} — {t.get('description') or '-'}"
+            f"{_fmt_rp(float(t.get('amount') or 0))} — {t.get('description') or '-'}"
         )
 
     return {
@@ -163,10 +212,69 @@ async def run_kasir_agent(
     )
     payload_data = extraction.model_dump()
 
+    txn_errors = validate_transaction_input(
+        amount=extraction.total_amount,
+        description=extraction.description,
+        transaction_date=extraction.transaction_date,
+    )
+    if txn_errors:
+        warning = format_validation_warning(txn_errors, context="transaksi keuangan")
+        clarification_data = {
+            "needs_clarification": True,
+            "validation_errors": txn_errors,
+            "clarification_form": {
+                "kind": "keuangan",
+                "action": "create_transaction",
+                "errors": txn_errors,
+                "prefill": {
+                    "transaction_type": extraction.transaction_type,
+                    "total_amount": (
+                        extraction.total_amount
+                        if extraction.total_amount and extraction.total_amount > 0
+                        else None
+                    ),
+                    "description": extraction.description or "",
+                    "category_name": extraction.category_name or "",
+                    "transaction_date": extraction.transaction_date or "",
+                },
+            },
+        }
+        await asyncio.to_thread(
+            repo.update_agent_task,
+            task_id,
+            "completed",
+            warning,
+            None,
+            clarification_data,
+        )
+        await event_bus.emit(
+            Event3D(
+                run_id=run_id,
+                business_id=business_id,
+                type="agent.state_changed",
+                agent_code="kasir_agent",
+                agent_id=agent_id,
+                room_node=room_node,
+                state="idle",
+                message=warning,
+                payload={"task_id": task_id, "validation_errors": txn_errors},
+            ),
+            repo=repo,
+            current_task_id=task_id,
+        )
+        return {
+            "task_id": task_id,
+            "status": "needs_clarification",
+            "requires_approval": False,
+            "summary": warning,
+            "data": clarification_data,
+        }
+
     if autonomy_mode == "ask_first":
+        txn_label = _human_txn_label(extraction.transaction_type)
         summary = (
-            f"Draf transaksi {extraction.transaction_type.upper()} sebesar "
-            f"Rp{extraction.total_amount:,.0f} ({extraction.description}) siap dicatat — menunggu persetujuan pemilik."
+            f"Saya sudah menyiapkan draf pencatatan {txn_label} sebesar "
+            f"{_fmt_rp(extraction.total_amount)} ({extraction.description}), menunggu persetujuan Anda."
         )
         await asyncio.to_thread(
             repo.update_agent_task,
@@ -211,9 +319,10 @@ async def run_kasir_agent(
         task_id,
         [i.model_dump() for i in extraction.items],
     )
+    txn_label = _human_txn_label(extraction.transaction_type)
     summary = (
-        f"Transaksi {extraction.transaction_type.upper()} Rp{extraction.total_amount:,.0f} "
-        f"('{extraction.description}') berhasil dicatat ke buku kas."
+        f"Catatan {txn_label} sebesar {_fmt_rp(extraction.total_amount)} "
+        f"('{extraction.description}') sudah berhasil disimpan ke buku kas."
     )
     await asyncio.to_thread(
         repo.update_agent_task,
@@ -309,10 +418,10 @@ async def run_akuntan_agent(
                 content=(
                     f"Instruksi: {instruction}\nPertanyaan User: {user_message}\n"
                     f"Konteks Agent Lain: {shared_context}\n\n"
-                    f"Rekap Hari Ini: Pemasukan Rp{stats['income_today']:,.0f}, "
-                    f"Pengeluaran Rp{stats['expense_today']:,.0f}, Arus Kas Bersih Rp{stats['net_today']:,.0f}\n"
-                    f"Rekap 7 Hari Terakhir: Pemasukan Rp{stats['income_7d']:,.0f}, "
-                    f"Pengeluaran Rp{stats['expense_7d']:,.0f}, Arus Kas Bersih Rp{stats['net_7d']:,.0f}\n"
+                    f"Rekap Hari Ini: Pemasukan {_fmt_rp(stats['income_today'])}, "
+                    f"Pengeluaran {_fmt_rp(stats['expense_today'])}, Arus Kas Bersih {_fmt_rp(stats['net_today'])}\n"
+                    f"Rekap 7 Hari Terakhir: Pemasukan {_fmt_rp(stats['income_7d'])}, "
+                    f"Pengeluaran {_fmt_rp(stats['expense_7d'])}, Arus Kas Bersih {_fmt_rp(stats['net_7d'])}\n"
                     f"Rincian per Kategori (30 hari): {stats['by_category']}\n"
                     f"Daftar Transaksi Terbaru:\n{stats['recent_lines']}"
                 )
@@ -330,8 +439,8 @@ async def run_akuntan_agent(
         report_body,
     )
     summary = (
-        f"Laporan keuangan selesai: Arus kas bersih 7 hari Rp{stats['net_7d']:,.0f} "
-        f"(Pemasukan Rp{stats['income_7d']:,.0f} vs Pengeluaran Rp{stats['expense_7d']:,.0f})."
+        f"Laporan keuangan selesai: Arus kas bersih 7 hari {_fmt_rp(stats['net_7d'])} "
+        f"(Pemasukan {_fmt_rp(stats['income_7d'])} vs Pengeluaran {_fmt_rp(stats['expense_7d'])})."
     )
     await asyncio.to_thread(repo.update_agent_task, task_id, "completed", summary)
     await event_bus.emit(
@@ -362,12 +471,12 @@ def _format_stock_mutation_summary(mut_res: dict[str, Any], fallback: str = "") 
     for c in mut_res.get("created") or []:
         parts.append(
             f"Menu/barang baru '{c['product_name']}' berhasil ditambahkan "
-            f"(Stok: {c['stock_qty']:g} {c.get('unit') or 'pcs'}, Min: {c['min_stock']:g}, Harga: Rp{float(c.get('price') or 0):,.0f})."
+            f"(Stok: {c['stock_qty']:g} {c.get('unit') or 'pcs'}, Min: {c['min_stock']:g}, Harga: {_fmt_rp(float(c.get('price') or 0))})."
         )
     for u in mut_res.get("updated") or []:
         parts.append(
             f"Stok '{u['product_name']}' diperbarui dari {float(u['old_stock']):g} menjadi {float(u['new_stock']):g} {u.get('unit') or 'pcs'} "
-            f"(Harga: Rp{float(u.get('price') or 0):,.0f}, Min: {float(u.get('min_stock') or 0):g})."
+            f"(Harga: {_fmt_rp(float(u.get('price') or 0))}, Min: {float(u.get('min_stock') or 0):g})."
         )
     for d in mut_res.get("deleted") or []:
         parts.append(f"Produk '{d['product_name']}' dihapus dari daftar stok.")
@@ -435,8 +544,10 @@ async def run_gudang_agent(
                     "Tentukan `intent` secara presisi dari perintah user:\n"
                     "1. `direct_mutation`: Gunakan jika user meminta:\n"
                     "   - Menambah menu baru / produk baru / barang baru -> `action='create_product'` "
-                    "(isi `product_name`, `stock_qty` stok awal default 0 bila tak disebut, `min_stock` default 5 bila tak disebut, "
-                    "`price` harga jual Rp, `cost_price` harga modal/HPP bila disebut, `unit` seperti pcs/cup/porsi/bungkus/botol/gram/kg/liter/ml).\n"
+                    "(isi `product_name`, `stock_qty` stok awal bila disebut user atau `null` jika tidak disebut, "
+                    "`min_stock` bila disebut user atau `null`, `price` harga jual Rp bila disebut user atau `null`, "
+                    "`cost_price` harga modal/HPP bila disebut, `unit` seperti pcs/cup/porsi/bungkus/botol/gram/kg/liter/ml). "
+                    "PENTING: JANGAN mengarang atau mengisi angka default sendiri jika user tidak menyebutkan harga atau jumlah stok—biarkan `null`!\n"
                     "   - Menambah jumlah stok barang yang sudah ada (mis. 'tambah stok X 5 biji') -> `action='add_stock'`, isi `quantity_delta`.\n"
                     "   - Mengurangi stok barang rusak/terpakai -> `action='reduce_stock'`, isi `quantity_delta`.\n"
                     "   - Mengubah angka stok eksak, harga jual, HPP, batas minimum, atau nama barang -> `action='update_product'`.\n"
@@ -465,12 +576,77 @@ async def run_gudang_agent(
     # JALUR 1: Mutasi langsung menu / stok oleh pemilik usaha
     if gudang_out.intent == "direct_mutation" and gudang_out.mutations:
         mut_list = [m.model_dump() for m in gudang_out.mutations]
-        if autonomy_mode == "ask_first":
-            draft_desc = ", ".join(
-                f"{m.action} '{m.product_name}'" for m in gudang_out.mutations
+        stock_errors = validate_stock_mutations(mut_list, existing_products=products)
+        if stock_errors:
+            warning = format_validation_warning(stock_errors, context="stok barang")
+            first_mut = mut_list[0]
+            raw_action = str(first_mut.get("action") or "create_product").lower()
+            raw_name = str(first_mut.get("product_name") or "").strip()
+            is_unmatched_new = (
+                raw_action in {"add_stock", "update_product"}
+                and bool(raw_name)
+                and _match_existing_product(products, raw_name) is None
             )
+            form_action = "create_product" if is_unmatched_new else raw_action
+            eff_stock_qty = (
+                first_mut.get("stock_qty")
+                if first_mut.get("stock_qty") is not None
+                else (first_mut.get("quantity_delta") if is_unmatched_new else None)
+            )
+            clarification_data = {
+                "needs_clarification": True,
+                "validation_errors": stock_errors,
+                "clarification_form": {
+                    "kind": "stok",
+                    "action": form_action,
+                    "errors": stock_errors,
+                    "prefill": {
+                        "product_name": raw_name,
+                        "new_name": first_mut.get("new_name") or "",
+                        "price": first_mut.get("price"),
+                        "cost_price": first_mut.get("cost_price"),
+                        "stock_qty": eff_stock_qty,
+                        "min_stock": first_mut.get("min_stock"),
+                        "quantity_delta": first_mut.get("quantity_delta"),
+                        "unit": first_mut.get("unit") or "pcs",
+                    },
+                },
+            }
+            await asyncio.to_thread(
+                repo.update_agent_task,
+                task_id,
+                "completed",
+                warning,
+                None,
+                clarification_data,
+            )
+            await event_bus.emit(
+                Event3D(
+                    run_id=run_id,
+                    business_id=business_id,
+                    type="agent.state_changed",
+                    agent_code="gudang_agent",
+                    agent_id=agent_id,
+                    room_node=room_node,
+                    state="idle",
+                    message=warning,
+                    payload={"task_id": task_id, "validation_errors": stock_errors},
+                ),
+                repo=repo,
+                current_task_id=task_id,
+            )
+            return {
+                "task_id": task_id,
+                "status": "needs_clarification",
+                "requires_approval": False,
+                "summary": warning,
+                "data": clarification_data,
+            }
+
+        if autonomy_mode == "ask_first":
+            draft_desc = _format_draft_mutations_desc(gudang_out.mutations)
             summary = (
-                f"Draf perubahan inventaris ({draft_desc}) siap dijalankan dan menunggu persetujuan pemilik."
+                f"Saya sudah menyiapkan draf {draft_desc}, silakan konfirmasi jika ingin langsung disimpan."
             )
             await asyncio.to_thread(
                 repo.update_agent_task,
@@ -667,8 +843,8 @@ async def run_analis_agent(
                 content=(
                     f"Instruksi: {instruction}\nPertanyaan User: {user_message}\n"
                     f"Konteks Agent Lain: {shared_context}\n\n"
-                    f"Omzet 7 Hari Terakhir: Rp{stats['income_7d']:,.0f} (Minggu sebelumnya: Rp{stats['income_prev_7d']:,.0f})\n"
-                    f"Pengeluaran 7 Hari Terakhir: Rp{stats['expense_7d']:,.0f}\n"
+                    f"Omzet 7 Hari Terakhir: {_fmt_rp(stats['income_7d'])} (Minggu sebelumnya: {_fmt_rp(stats['income_prev_7d'])})\n"
+                    f"Pengeluaran 7 Hari Terakhir: {_fmt_rp(stats['expense_7d'])}\n"
                     f"Data Produk & Stok:\n{products_txt}\n\n"
                     f"Transaksi Terbaru:\n{stats['recent_lines']}"
                 )
@@ -781,9 +957,9 @@ async def run_promo_agent(
     doc_lines = [f"# {promo_out.campaign_title}\n\n{promo_out.summary}\n"]
     for s in promo_out.suggestions:
         doc_lines.append(
-            f"- **{s.product_name}**: Harga Normal Rp{s.normal_price:,.0f} → "
-            f"Promo Rp{s.promo_price:,.0f} (Diskon {s.discount_percent:.0f}%) | "
-            f"HPP Rp{s.cost_price:,.0f} | Margin Bersih Rp{s.net_margin_per_unit:,.0f}/unit ({s.net_margin_percent:.1f}%) — {s.rationale}"
+            f"- **{s.product_name}**: Harga Normal {_fmt_rp(s.normal_price)} → "
+            f"Promo {_fmt_rp(s.promo_price)} (Diskon {s.discount_percent:.0f}%) | "
+            f"HPP {_fmt_rp(s.cost_price)} | Margin Bersih {_fmt_rp(s.net_margin_per_unit)}/unit ({s.net_margin_percent:.1f}%) — {s.rationale}"
         )
 
     saved = await asyncio.to_thread(
@@ -922,7 +1098,7 @@ async def run_copywriter_agent(
         "caption_content_id": caption_saved["id"],
         "poster_content_id": poster_saved["id"],
     }
-    summary = f"Caption promosi '{copy_out.title}' & desain poster ({poster_asset['url']}) siap digunakan."
+    summary = f"Caption promosi '{copy_out.title}' dan desain posternya siap digunakan."
     await asyncio.to_thread(repo.update_agent_task, task_id, "completed", summary, None, out_dict)
     await event_bus.emit(
         Event3D(
@@ -1118,9 +1294,10 @@ async def resolve_task_approval(
             payload.get("items", []),
         )
         exec_result = {"recorded_transaction": recorded["transaction"]}
+        txn_label = _human_txn_label(payload.get("transaction_type"))
         summary = (
-            f"Disetujui & dicatat: Transaksi {payload.get('transaction_type', '').upper()} "
-            f"Rp{float(payload.get('total_amount', 0)):,.0f}."
+            f"Disetujui dan dicatat: {txn_label} sebesar "
+            f"{_fmt_rp(float(payload.get('total_amount', 0)))}."
         )
     elif action == "update_stock":
         mutations = payload.get("mutations") or []

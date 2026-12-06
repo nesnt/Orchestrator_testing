@@ -12,6 +12,7 @@ class OrchestratorState(TypedDict):
     # agent_code -> metadata row dari public.agents
     active_agents: dict[str, dict[str, Any]]
     user_message: str
+    chat_history: str
     origin_message_id: int | None
     receipt_image_b64: str | None
     receipt_mime_type: str

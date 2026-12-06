@@ -116,8 +116,10 @@ def extract_receipt_multimodal(
     system_instruction = (
         "Kamu adalah Agen Kasir UMKM yang teliti. Ekstrak detail transaksi (income untuk penjualan, "
         "expense untuk pengeluaran/belanja) dalam Rupiah. Cocokkan nama produk dengan daftar produk toko "
-        "jika merupakan penjualan produk. Jika user menyebut penjualan produk tanpa total Rupiah eksplisit, "
-        "hitung unit_price dari harga Jual produk di Daftar Produk Toko dan kalikan dengan quantity untuk mengisi total_amount.\n\n"
+        "Jika user menyebut penjualan produk tanpa total Rupiah eksplisit, "
+        "hitung unit_price dari harga Jual produk di Daftar Produk Toko dan kalikan dengan quantity untuk mengisi total_amount. "
+        "PENTING: Jika user TIDAK menyebutkan nominal Rupiah maupun jumlah produk yang dijual/dibeli secara jelas, "
+        "JANGAN mengarang atau menebak nominal—isi total_amount=0.\n\n"
         f"Daftar Produk Toko:\n{products_summary}\n\n"
         f"Daftar Kategori Transaksi:\n{categories_summary}"
     )
@@ -195,10 +197,110 @@ def generate_poster_asset(
                                 "format": "png",
                                 "file_name": file_name,
                                 "url": f"/assets/{file_name}",
+                                "wa_file_name": file_name,
+                                "wa_url": f"/assets/{file_name}",
                                 "generator": img_model,
                             }
             except Exception:
                 continue
+    except Exception:
+        pass
+
+    # Fallback 1: Hugging Face Inference API (jika HF_TOKEN diisi di .env)
+    try:
+        settings = get_settings()
+        hf_token = (settings.hf_token or "").strip()
+        if hf_token:
+            import httpx
+
+            prompt_text = (
+                f"Create a clean modern promotional social media poster for Indonesian SME '{business_name}'. "
+                f"Headline text on poster: '{headline}'. Subheadline: '{subheadline}'. "
+                f"Visual scene: {visual_prompt}. Vibrant commercial photography style, 1:1 square."
+            )
+            hf_url = f"https://router.huggingface.co/hf-inference/models/{settings.hf_image_model}"
+            with httpx.Client(timeout=35.0) as http_client:
+                hf_resp = http_client.post(
+                    hf_url,
+                    headers={"Authorization": f"Bearer {hf_token}"},
+                    json={"inputs": prompt_text},
+                )
+            if hf_resp.status_code == 200 and hf_resp.headers.get("content-type", "").startswith("image/"):
+                ext = "jpg" if "jpeg" in hf_resp.headers.get("content-type", "") else "png"
+                file_name = f"poster_{asset_id}.{ext}"
+                file_path = output_dir / file_name
+                file_path.write_bytes(hf_resp.content)
+                return {
+                    "format": ext,
+                    "file_name": file_name,
+                    "url": f"/assets/{file_name}",
+                    "wa_file_name": file_name,
+                    "wa_url": f"/assets/{file_name}",
+                    "generator": settings.hf_image_model,
+                }
+    except Exception:
+        pass
+
+    # Fallback 2: Pollinations AI (gratis tanpa API key)
+    try:
+        from urllib.parse import quote
+        import httpx
+
+        prompt_text = (
+            f"Clean modern promotional social media poster for Indonesian SME {business_name}, "
+            f"{headline}, {subheadline}, {visual_prompt}, vibrant commercial photography, 1:1 square"
+        )
+        poll_url = (
+            f"https://image.pollinations.ai/prompt/{quote(prompt_text)}"
+            "?width=1024&height=1024&nologo=true"
+        )
+        with httpx.Client(timeout=35.0, follow_redirects=True) as http_client:
+            poll_resp = http_client.get(poll_url)
+        ct = poll_resp.headers.get("content-type", "")
+        if poll_resp.status_code == 200 and ct.startswith("image/") and len(poll_resp.content) > 1000:
+            ext = "jpg" if "jpeg" in ct else "png"
+            wa_file_name = f"poster_{asset_id}_wa.{ext}"
+            (output_dir / wa_file_name).write_bytes(poll_resp.content)
+            mime_out = "image/jpeg" if "jpeg" in ct else "image/png"
+            b64_img = base64.b64encode(poll_resp.content).decode("ascii")
+            safe_biz = html.escape(business_name[:40])
+            safe_head = html.escape(headline[:44])
+            safe_sub = html.escape(subheadline[:85])
+            poster_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800" viewBox="0 0 800 800">
+  <defs>
+    <linearGradient id="overlay" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.55"/>
+      <stop offset="35%" stop-color="#0F172A" stop-opacity="0.08"/>
+      <stop offset="65%" stop-color="#0F172A" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.94"/>
+    </linearGradient>
+    <clipPath id="cardClip">
+      <rect width="800" height="800" rx="32"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#cardClip)">
+    <image href="data:{mime_out};base64,{b64_img}" width="800" height="800" preserveAspectRatio="xMidYMid slice"/>
+    <rect width="800" height="800" fill="url(#overlay)"/>
+    <rect x="44" y="44" width="712" height="712" rx="24" fill="none" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="2"/>
+    <rect x="72" y="72" width="290" height="44" rx="22" fill="#0F172A" fill-opacity="0.72" stroke="#FDE68A" stroke-opacity="0.6"/>
+    <text x="217" y="101" text-anchor="middle" fill="#FDE68A" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="700" letter-spacing="2">{safe_biz.upper()}</text>
+    <text x="72" y="558" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="48" font-weight="800">{safe_head}</text>
+    <text x="72" y="612" fill="#E2E8F0" font-family="Segoe UI, Arial, sans-serif" font-size="24" font-weight="500">{safe_sub}</text>
+    <rect x="72" y="652" width="264" height="62" rx="31" fill="#FDE047"/>
+    <text x="204" y="692" text-anchor="middle" fill="#0F172A" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="800">PESAN SEKARANG</text>
+  </g>
+</svg>"""
+            file_name = f"poster_{asset_id}.svg"
+            file_path = output_dir / file_name
+            file_path.write_text(poster_svg, encoding="utf-8")
+            return {
+                "format": "svg",
+                "file_name": file_name,
+                "url": f"/assets/{file_name}",
+                "wa_file_name": wa_file_name,
+                "wa_url": f"/assets/{wa_file_name}",
+                "generator": "pollinations-ai+poster-typography",
+            }
     except Exception:
         pass
 
