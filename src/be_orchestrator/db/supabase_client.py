@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import re
 from typing import Any
 
 from supabase import Client, create_client
@@ -91,6 +92,27 @@ def normalize_goods_unit(raw_unit: str | None) -> str:
     if cleaned in VALID_GOODS_UNITS:
         return cleaned
     return UNIT_SYNONYMS.get(cleaned, "pcs")
+
+
+def generate_auto_sku(name: str, existing_skus: list[str]) -> str:
+    """Generate SKU code matching frontend ProductDrawer (e.g. 'Es Matcha' -> 'EMA-001')."""
+    cleaned = re.sub(r"[^A-Z0-9\s]", " ", (name or "").upper()).strip()
+    words = [w for w in cleaned.split() if w]
+    prefix = ""
+    if len(words) >= 3:
+        prefix = f"{words[0][0]}{words[1][0]}{words[2][0]}"
+    elif len(words) == 2:
+        prefix = f"{words[0][0]}{words[1][:2]}"
+    elif len(words) == 1:
+        prefix = words[0][:3]
+    prefix = prefix.ljust(3, "X")[:3]
+
+    used = {str(s).strip().upper() for s in existing_skus if s}
+    for idx in range(1, 1000):
+        candidate = f"{prefix}-{idx:03d}"
+        if candidate not in used:
+            return candidate
+    return f"{prefix}-{int(datetime.now(timezone.utc).timestamp()) % 10000:04d}"
 
 
 class BusinessRepository:
@@ -915,7 +937,9 @@ class BusinessRepository:
                     if mut.get("cost_price") is not None
                     else None
                 )
-                sku_val = str(mut["sku"]).strip() if mut.get("sku") else None
+                clean_title = raw_name or "Produk Baru"
+                existing_skus = [str(p.get("sku") or "") for p in products]
+                explicit_sku = str(mut["sku"]).strip() if mut.get("sku") else ""
 
                 if exact_existing:
                     old_stock = float(exact_existing.get("stock_qty") or 0.0)
@@ -937,8 +961,13 @@ class BusinessRepository:
                         upd_fields["min_stock"] = min_s
                     if mut.get("unit") is not None:
                         upd_fields["unit"] = unit_val
-                    if sku_val:
-                        upd_fields["sku"] = sku_val
+                    existing_sku = str(exact_existing.get("sku") or "").strip()
+                    if explicit_sku:
+                        upd_fields["sku"] = explicit_sku
+                    elif not existing_sku:
+                        upd_fields["sku"] = generate_auto_sku(
+                            str(exact_existing.get("name") or clean_title), existing_skus
+                        )
                     res = (
                         self.db.table("products")
                         .update(upd_fields)
@@ -961,6 +990,7 @@ class BusinessRepository:
                     )
                 else:
                     clean_title = raw_name or "Produk Baru"
+                    sku_val = explicit_sku or generate_auto_sku(clean_title, existing_skus)
                     ins_payload: dict[str, Any] = {
                         "business_id": business_id,
                         "item_type": "goods",
@@ -1014,11 +1044,16 @@ class BusinessRepository:
                         if mut.get("cost_price") is not None
                         else None
                     )
+                    existing_skus = [str(p.get("sku") or "") for p in products]
                     ins_payload = {
                         "business_id": business_id,
                         "item_type": "goods",
                         "name": raw_name,
-                        "sku": str(mut["sku"]).strip() if mut.get("sku") else None,
+                        "sku": (
+                            str(mut["sku"]).strip()
+                            if mut.get("sku")
+                            else generate_auto_sku(raw_name, existing_skus)
+                        ),
                         "unit": unit_val,
                         "price": sell_price,
                         "cost_price": cost_p,
