@@ -8,12 +8,13 @@ from pydantic import BaseModel, Field
 
 
 # ============================================================================
-# Katalog 7 Agent Codes (sinkron dengan public.agents di THREEPROJECTKM)
+# Katalog 8 Agent Codes (sinkron dengan public.agents di THREEPROJECTKM)
 # ============================================================================
 AgentCode = Literal[
     "kasir_agent",
     "akuntan_agent",
     "gudang_agent",
+    "penjadwal_agent",
     "copywriter_agent",
     "promo_agent",
     "balas_chat_agent",
@@ -226,6 +227,63 @@ class CopywriterOutput(BaseModel):
     )
 
 
+class ScheduleEntryDraft(BaseModel):
+    customer_or_topic: str = Field(
+        description="Nama pelanggan, agenda pesanan, shift, atau topik pengingat"
+    )
+    service_or_item: str = Field(
+        default="",
+        description="Layanan, menu/pesanan, atau aktivitas operasional yang dijadwalkan",
+    )
+    scheduled_date: str = Field(
+        default="",
+        description="Tanggal jadwal dalam format YYYY-MM-DD (atau label hari jika tanggal spesifik tidak disebut)",
+    )
+    scheduled_time: str = Field(
+        default="",
+        description="Jam jadwal dalam format HH:MM (mis. '14:00' atau '09:00-11:00')",
+    )
+    notes: str = Field(default="", description="Catatan tambahan atau pengingat khusus")
+
+
+class PenjadwalOutput(BaseModel):
+    intent: Literal[
+        "create_booking_or_schedule",
+        "update_report_schedule",
+        "update_work_hours",
+        "info_only",
+    ] = Field(
+        description=(
+            "create_booking_or_schedule: mencatat/menyusun jadwal booking pelanggan, antrean pesanan, shift, atau pengingat tugas rutin; "
+            "update_report_schedule: mengatur/mengubah jadwal pengiriman laporan harian otomatis (jam kirim atau aktif/nonaktif); "
+            "update_work_hours: mengubah jam kerja/operasional harian usaha (jam buka & tutup); "
+            "info_only: menjawab pertanyaan seputar jadwal booking/antrean, jam operasional, atau jadwal laporan harian saat ini"
+        )
+    )
+    title: str = Field(description="Judul ringkas jadwal atau agenda (mis. 'Jadwal Booking Pelanggan')")
+    summary: str = Field(description="Ringkasan jelas hasil pengaturan jadwal untuk disampaikan ke pemilik")
+    schedule_entries: list[ScheduleEntryDraft] = Field(
+        default_factory=list,
+        description="Daftar slot booking, antrean pesanan, atau agenda pengingat yang disusun",
+    )
+    report_is_active: bool | None = Field(
+        default=None,
+        description="Diisi True/False hanya saat intent == update_report_schedule",
+    )
+    report_send_time: str | None = Field(
+        default=None,
+        description="Format HH:MM (mis. '20:00') saat intent == update_report_schedule",
+    )
+    work_start: str | None = Field(
+        default=None,
+        description="Format HH:MM jam mulai operasional saat intent == update_work_hours",
+    )
+    work_end: str | None = Field(
+        default=None,
+        description="Format HH:MM jam selesai operasional saat intent == update_work_hours",
+    )
+
+
 # ============================================================================
 # API Request / Response Models
 # ============================================================================
@@ -292,3 +350,8 @@ class WhatsAppTestRequest(BaseModel):
 class ReportScheduleRequest(BaseModel):
     is_active: bool
     send_time: str | None = None
+
+
+class UpdateProblemsRequest(BaseModel):
+    problems: list[str] = Field(min_length=1)
+    other_note: str | None = None

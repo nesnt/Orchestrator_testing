@@ -9,6 +9,8 @@ class OrchestratorState(TypedDict):
     session_id: str
     business_info: dict[str, Any]
     preferences: dict[str, Any]
+    business_problems: list[dict[str, Any]]
+    work_hours_note: str
     # agent_code -> metadata row dari public.agents
     active_agents: dict[str, dict[str, Any]]
     user_message: str

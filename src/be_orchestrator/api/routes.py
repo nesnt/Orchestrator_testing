@@ -4,11 +4,12 @@ import asyncio
 import base64
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+import re
+from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, PlainTextResponse
 
 from be_orchestrator.agents.llm import LLMConfigError
 from be_orchestrator.agents.specialists import resolve_task_approval
@@ -33,12 +34,15 @@ from be_orchestrator.schemas import (
     TaskDecisionRequest,
     ToggleAgentRequest,
     UpdatePreferencesRequest,
+    UpdateProblemsRequest,
     WhatsAppConnectRequest,
     WhatsAppTestRequest,
 )
+from be_orchestrator.services.daily_report import generate_and_archive_daily_report
 from be_orchestrator.ws.event_bus import event_bus
 
 router = APIRouter(prefix="/api/v1", tags=["Orchestrator & Agents"])
+ASSETS_DIR = Path("generated_assets")
 
 
 @router.get("/businesses", summary="Daftar bisnis UMKM yang tersedia")
@@ -93,6 +97,21 @@ async def toggle_agent(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.get(
+    "/businesses/{business_id}/settings",
+    summary="Ambil seluruh konfigurasi Setting UMKM (F-39, F-40, F-41, F-43)",
+)
+async def get_business_settings(
+    business_id: str,
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+        return await asyncio.to_thread(repo.get_settings_bundle, resolved_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.patch(
     "/businesses/{business_id}/preferences",
     summary="Ubah mode otonomi, gaya bahasa, dan jam kerja agent",
@@ -131,6 +150,165 @@ async def upsert_report_schedule(
         body.send_time,
     )
     return {"business_id": resolved_id, "report_schedule": schedule}
+
+
+@router.post(
+    "/businesses/{business_id}/reports/daily/run",
+    summary="Jalankan ringkasan laporan harian secara langsung dan simpan ke Arsip (F-41)",
+)
+async def run_daily_report_now(
+    business_id: str,
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+        return await generate_and_archive_daily_report(resolved_id, repo)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.put(
+    "/businesses/{business_id}/problems",
+    summary="Perbarui daftar prioritas masalah utama UMKM pasca-onboarding (F-43)",
+)
+async def update_problems(
+    business_id: str,
+    body: UpdateProblemsRequest,
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+        problems = await asyncio.to_thread(
+            repo.update_business_problems, resolved_id, body.problems, body.other_note
+        )
+        return {"business_id": resolved_id, "problems": problems}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ============================================================================
+# ARCHIVES ENDPOINTS (F-30, F-31, F-32)
+# ============================================================================
+@router.get(
+    "/businesses/{business_id}/archives",
+    summary="Daftar arsip konten/laporan hasil generate AI dengan filter tipe & tanggal",
+)
+async def list_archives(
+    business_id: str,
+    content_type: Literal["all", "image", "caption", "document", "report"] = Query(
+        default="all"
+    ),
+    date_from: str | None = Query(default=None, description="ISO datetime mulai (UTC)"),
+    date_to: str | None = Query(default=None, description="ISO datetime selesai (UTC)"),
+    specific_date: str | None = Query(
+        default=None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="Filter tanggal YYYY-MM-DD"
+    ),
+    search: str | None = Query(default=None, description="Kata kunci judul, isi, atau nama agen"),
+    sort: Literal["newest", "oldest", "title_asc"] = Query(default="newest"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+        data = await asyncio.to_thread(
+            repo.list_generated_content,
+            resolved_id,
+            content_type,
+            date_from,
+            date_to,
+            specific_date,
+            search,
+            sort,
+            limit,
+            offset,
+        )
+        return {"business_id": resolved_id, **data}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get(
+    "/businesses/{business_id}/archives/{content_id}",
+    summary="Ambil detail satu item arsip hasil generate AI",
+)
+async def get_archive_item(
+    business_id: str,
+    content_id: str,
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+        return await asyncio.to_thread(repo.get_generated_content_item, resolved_id, content_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get(
+    "/businesses/{business_id}/archives/{content_id}/download",
+    summary="Unduh berkas arsip (SVG/PNG poster, Markdown dokumen/laporan, atau TXT caption)",
+)
+async def download_archive_item(
+    business_id: str,
+    content_id: str,
+    repo: BusinessRepository = Depends(get_repo),
+):
+    try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+        item = await asyncio.to_thread(repo.get_generated_content_item, resolved_id, content_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    raw_title = (item.get("title") or item.get("type") or "arsip-ai").strip().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", raw_title).strip("-")[:48] or "arsip-ai"
+    content_type = item.get("type")
+    body = (item.get("body") or "").strip()
+
+    if content_type == "image" and body.startswith("/assets/"):
+        rel_name = body[len("/assets/") :].split("?")[0].strip()
+        if rel_name and "/" not in rel_name and "\\" not in rel_name:
+            target_path = (ASSETS_DIR / rel_name).resolve()
+            if target_path.parent == ASSETS_DIR.resolve() and target_path.is_file():
+                ext = target_path.suffix or ".svg"
+                media_map = {
+                    ".svg": "image/svg+xml",
+                    ".png": "image/png",
+                    ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg",
+                }
+                return FileResponse(
+                    path=str(target_path),
+                    filename=f"{slug}{ext}",
+                    media_type=media_map.get(ext.lower(), "application/octet-stream"),
+                )
+        raise HTTPException(status_code=404, detail="Berkas gambar poster tidak ditemukan di server.")
+
+    is_markdown = content_type in ("document", "report")
+    ext = "md" if is_markdown else "txt"
+    media_type = "text/markdown; charset=utf-8" if is_markdown else "text/plain; charset=utf-8"
+    return Response(
+        content=f"{body}\n",
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{slug}.{ext}"'},
+    )
+
+
+@router.delete(
+    "/businesses/{business_id}/archives/{content_id}",
+    summary="Hapus item arsip & bersihkan aset lokal poster bila ada",
+)
+async def delete_archive_item(
+    business_id: str,
+    content_id: str,
+    repo: BusinessRepository = Depends(get_repo),
+) -> dict[str, Any]:
+    try:
+        resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
+        return await asyncio.to_thread(
+            repo.delete_generated_content, resolved_id, content_id, ASSETS_DIR
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post(

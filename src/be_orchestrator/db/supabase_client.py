@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
 import re
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from supabase import Client, create_client
@@ -280,6 +281,7 @@ class BusinessRepository:
         return {
             "business": business,
             "preferences": preferences,
+            "problems": self.get_business_problems(business_id),
             "whatsapp_connection": self.get_whatsapp_connection(business_id),
             "report_schedule": self.get_report_schedule(business_id),
             "agents": catalog,
@@ -340,13 +342,132 @@ class BusinessRepository:
             updates["work_end"] = work_end
         if not updates:
             return {}
+        updates["updated_at"] = datetime.now(timezone.utc).isoformat()
+        existing = (
+            self.db.table("agent_preferences")
+            .select("business_id")
+            .eq("business_id", business_id)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            res = (
+                self.db.table("agent_preferences")
+                .update(updates)
+                .eq("business_id", business_id)
+                .execute()
+            )
+            return res.data[0] if res.data else updates
+
+        payload = {
+            "business_id": business_id,
+            "autonomy_mode": autonomy_mode or "ask_first",
+            "tone": tone or "friendly",
+            "work_start": work_start or "08:00",
+            "work_end": work_end or "17:00",
+            "updated_at": updates["updated_at"],
+        }
         res = (
             self.db.table("agent_preferences")
-            .update(updates)
+            .upsert(payload, on_conflict="business_id")
+            .execute()
+        )
+        return res.data[0] if res.data else payload
+
+    def get_business_problems(self, business_id: str) -> list[dict[str, Any]]:
+        opts_res = (
+            self.db.table("problem_options")
+            .select("id, code, label, sort_order")
+            .order("sort_order")
+            .execute()
+        )
+        opt_map = {row["id"]: row for row in (opts_res.data or [])}
+        bp_res = (
+            self.db.table("business_problems")
+            .select("problem_id, note")
             .eq("business_id", business_id)
             .execute()
         )
-        return res.data[0] if res.data else updates
+        items: list[dict[str, Any]] = []
+        for row in bp_res.data or []:
+            meta = opt_map.get(row["problem_id"])
+            if not meta:
+                continue
+            items.append(
+                {
+                    "problem_id": row["problem_id"],
+                    "code": meta["code"],
+                    "label": meta["label"],
+                    "note": row.get("note"),
+                }
+            )
+        return items
+
+    def update_business_problems(
+        self,
+        business_id: str,
+        problem_codes: list[str],
+        other_note: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_codes = [c.strip() for c in problem_codes if c and c.strip()]
+        if not clean_codes:
+            raise ValueError("Pilih minimal satu prioritas masalah utama usaha.")
+
+        opts_res = (
+            self.db.table("problem_options")
+            .select("id, code, label, sort_order")
+            .order("sort_order")
+            .execute()
+        )
+        code_to_opt = {row["code"]: row for row in (opts_res.data or [])}
+        rows_to_insert: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        for code in clean_codes:
+            opt = code_to_opt.get(code)
+            if not opt or opt["id"] in seen_ids:
+                continue
+            seen_ids.add(opt["id"])
+            rows_to_insert.append(
+                {
+                    "business_id": business_id,
+                    "problem_id": opt["id"],
+                    "note": (other_note.strip() or None) if (code == "other" and other_note) else None,
+                }
+            )
+
+        if not rows_to_insert:
+            raise ValueError("Tidak ada kode masalah usaha yang valid.")
+
+        self.db.table("business_problems").delete().eq("business_id", business_id).execute()
+        self.db.table("business_problems").insert(rows_to_insert).execute()
+        return self.get_business_problems(business_id)
+
+    def get_settings_bundle(self, business_id: str) -> dict[str, Any]:
+        ctx = self.get_business_context(business_id)
+        opts_res = (
+            self.db.table("problem_options")
+            .select("id, code, label, sort_order")
+            .order("sort_order")
+            .execute()
+        )
+        return {
+            "business_id": business_id,
+            "timezone": ctx["business"].get("timezone") or "Asia/Jakarta",
+            "preferences": ctx["preferences"],
+            "report_schedule": ctx["report_schedule"],
+            "whatsapp_connection": ctx["whatsapp_connection"],
+            "problems": ctx["problems"],
+            "problem_options": opts_res.data or [],
+        }
+
+    def list_active_report_schedules(self) -> list[dict[str, Any]]:
+        res = (
+            self.db.table("report_schedules")
+            .select("id, business_id, is_active, send_time, businesses(id, name, timezone)")
+            .eq("is_active", True)
+            .execute()
+        )
+        return res.data or []
 
     def get_report_schedule(self, business_id: str) -> dict[str, Any] | None:
         res = (
@@ -1235,3 +1356,150 @@ class BusinessRepository:
             .execute()
         )
         return res.data[0]
+
+    # ------------------------------------------------------------------
+    # Modul Arsip (F-30, F-31, F-32)
+    # ------------------------------------------------------------------
+    def _enrich_archive_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        agents_res = (
+            self.db.table("agents")
+            .select("id, code, name, character_color")
+            .execute()
+        )
+        agent_map = {a["id"]: a for a in (agents_res.data or [])}
+
+        file_ids = list({r["file_id"] for r in rows if r.get("file_id")})
+        file_map: dict[str, dict[str, Any]] = {}
+        if file_ids:
+            files_res = (
+                self.db.table("files")
+                .select("id, storage_path, mime_type, original_name, size_bytes")
+                .in_("id", file_ids)
+                .execute()
+            )
+            file_map = {f["id"]: f for f in (files_res.data or [])}
+
+        enriched: list[dict[str, Any]] = []
+        for row in rows:
+            ag_id = row.get("agent_id")
+            f_id = row.get("file_id")
+            enriched.append(
+                {
+                    **row,
+                    "agent": agent_map.get(ag_id) if ag_id else None,
+                    "file": file_map.get(f_id) if f_id else None,
+                }
+            )
+        return enriched
+
+    def list_generated_content(
+        self,
+        business_id: str,
+        content_type: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        specific_date: str | None = None,
+        search: str | None = None,
+        sort_order: str = "newest",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        query = (
+            self.db.table("generated_content")
+            .select("id, business_id, agent_id, task_id, type, title, body, file_id, created_at")
+            .eq("business_id", business_id)
+        )
+        if content_type and content_type != "all":
+            query = query.eq("type", content_type)
+        if specific_date:
+            query = query.gte("created_at", f"{specific_date}T00:00:00Z").lte(
+                "created_at", f"{specific_date}T23:59:59Z"
+            )
+        else:
+            if date_from:
+                query = query.gte("created_at", date_from)
+            if date_to:
+                query = query.lte("created_at", date_to)
+
+        ascending = sort_order == "oldest"
+        res = query.order("created_at", desc=not ascending).execute()
+        enriched = self._enrich_archive_rows(res.data or [])
+
+        if search and search.strip():
+            kw = search.strip().lower()
+            enriched = [
+                item
+                for item in enriched
+                if kw in (item.get("title") or "").lower()
+                or kw in (item.get("body") or "").lower()
+                or kw in ((item.get("agent") or {}).get("name") or "").lower()
+            ]
+
+        if sort_order == "title_asc":
+            enriched.sort(key=lambda item: (item.get("title") or "").lower())
+
+        total = len(enriched)
+        paged = enriched[offset : offset + limit]
+        return {"total": total, "items": paged}
+
+    def get_generated_content_item(
+        self, business_id: str, content_id: str
+    ) -> dict[str, Any]:
+        res = (
+            self.db.table("generated_content")
+            .select("id, business_id, agent_id, task_id, type, title, body, file_id, created_at")
+            .eq("id", content_id)
+            .eq("business_id", business_id)
+            .limit(1)
+            .execute()
+        )
+        if not res.data:
+            raise ValueError(f"Item arsip '{content_id}' tidak ditemukan.")
+        return self._enrich_archive_rows(res.data)[0]
+
+    def delete_generated_content(
+        self,
+        business_id: str,
+        content_id: str,
+        assets_dir: Path = Path("generated_assets"),
+    ) -> dict[str, Any]:
+        item = self.get_generated_content_item(business_id, content_id)
+        (
+            self.db.table("generated_content")
+            .delete()
+            .eq("id", content_id)
+            .eq("business_id", business_id)
+            .execute()
+        )
+
+        asset_deleted = False
+        body = (item.get("body") or "").strip()
+        if item.get("type") == "image" and body.startswith("/assets/"):
+            rel_name = body[len("/assets/") :].split("?")[0].strip()
+            if rel_name and "/" not in rel_name and "\\" not in rel_name:
+                target_path = (assets_dir / rel_name).resolve()
+                base_dir = assets_dir.resolve()
+                if target_path.parent == base_dir and target_path.is_file():
+                    target_path.unlink(missing_ok=True)
+                    asset_deleted = True
+
+        return {
+            "deleted_id": content_id,
+            "asset_deleted": asset_deleted,
+        }
+
+    def has_daily_report_with_title_prefix(
+        self, business_id: str, title_prefix: str
+    ) -> bool:
+        res = (
+            self.db.table("generated_content")
+            .select("id")
+            .eq("business_id", business_id)
+            .eq("type", "report")
+            .ilike("title", f"{title_prefix}%")
+            .limit(1)
+            .execute()
+        )
+        return bool(res.data)

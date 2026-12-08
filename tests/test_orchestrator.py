@@ -14,8 +14,10 @@ from be_orchestrator.schemas import (
     ExtractedReceiptItem,
     GudangOutput,
     KasirExtraction,
+    PenjadwalOutput,
     PlannedStep,
     RestockItemDraft,
+    ScheduleEntryDraft,
     StockMutationItem,
 )
 
@@ -73,6 +75,15 @@ class FakeBusinessRepo:
                 "code": "gudang_agent",
                 "name": "Agen Gudang",
                 "description": "Mengelola menu, stok barang, dan draf supplier",
+                "is_available": True,
+                "is_active": True,
+                "room_node": "Room_Stock",
+            },
+            {
+                "id": 8,
+                "code": "penjadwal_agent",
+                "name": "Agen Penjadwal",
+                "description": "Mengatur jadwal booking pelanggan, antrean pesanan, serta jadwal laporan",
                 "is_available": True,
                 "is_active": True,
                 "room_node": "Room_Stock",
@@ -209,7 +220,11 @@ class FakeBusinessRepo:
         origin_message_id: int | None = None,
     ) -> dict[str, Any]:
         t_id = f"task_{len(self.tasks) + 1}"
-        code_map = {1: ("kasir_agent", "Room_Finance"), 3: ("gudang_agent", "Room_Stock")}
+        code_map = {
+            1: ("kasir_agent", "Room_Finance"),
+            3: ("gudang_agent", "Room_Stock"),
+            8: ("penjadwal_agent", "Room_Stock"),
+        }
         code, room = code_map.get(agent_id, ("kasir_agent", "Room_Finance"))
         row = {
             "id": t_id,
@@ -245,6 +260,39 @@ class FakeBusinessRepo:
     def get_agent_task(self, task_id: str) -> dict[str, Any] | None:
         return self.tasks.get(task_id)
 
+    def list_business_tasks(
+        self, business_id: str, status: str | None = None, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        rows = list(self.tasks.values())
+        if status:
+            rows = [r for r in rows if r.get("status") == status]
+        return rows[:limit]
+
+    def save_generated_content(
+        self,
+        business_id: str,
+        agent_id: int | None,
+        task_id: str | None,
+        content_type: str,
+        title: str,
+        body: str,
+    ) -> dict[str, Any]:
+        docs = getattr(self, "generated_docs", None)
+        if docs is None:
+            docs = []
+            self.generated_docs = docs
+        row = {
+            "id": f"doc_{len(docs) + 1}",
+            "business_id": business_id,
+            "agent_id": agent_id,
+            "task_id": task_id,
+            "type": content_type,
+            "title": title,
+            "body": body,
+        }
+        docs.append(row)
+        return row
+
     def update_agent_live_status(
         self,
         business_id: str,
@@ -270,7 +318,7 @@ def test_health_and_openapi() -> None:
     res = client.get("/health")
     assert res.status_code == 200
     assert res.json()["status"] == "ok"
-    assert res.json()["catalog_agents_count"] == 7
+    assert res.json()["catalog_agents_count"] == 8
 
     schema_res = client.get("/openapi.json")
     assert schema_res.status_code == 200
@@ -703,3 +751,92 @@ def test_whatsapp_connect_test_disconnect_and_webhook_flow() -> None:
     assert res_disc.json()["connection"]["status"] == "disconnected"
 
     app.dependency_overrides.clear()
+
+
+def test_generate_auto_sku_format_and_uniqueness() -> None:
+    from be_orchestrator.db.supabase_client import generate_auto_sku
+
+    assert generate_auto_sku("Kopi Susu Aren", []) == "KSA-001"
+    assert generate_auto_sku("Es Matcha", []) == "EMA-001"
+    assert generate_auto_sku("Es Matcha", ["EMA-001"]) == "EMA-002"
+    assert generate_auto_sku("Gula", ["GUL-001", "gul-002"]) == "GUL-003"
+
+
+def test_penjadwal_agent_booking_and_hitl_approval() -> None:
+    fake_repo = FakeBusinessRepo(autonomy_mode="ask_first")
+    app.dependency_overrides[get_repo] = lambda: fake_repo
+
+    fake_plan = ExecutionPlan(
+        goal_summary="Jadwalkan booking pesanan katering 30 porsi",
+        steps=[
+            PlannedStep(
+                step_number=1,
+                agent_code="penjadwal_agent",
+                task_title="Jadwalkan booking katering Ibu Rina",
+                instruction="Catat jadwal booking pesanan katering 30 porsi atas nama Ibu Rina besok pukul 10:00",
+                reason="Pengaturan jadwal booking pesanan",
+            )
+        ],
+    )
+
+    fake_penjadwal = PenjadwalOutput(
+        intent="create_booking_or_schedule",
+        title="Jadwal Booking Katering Ibu Rina",
+        summary="Booking katering 30 porsi Ibu Rina dijadwalkan pada 2026-12-09 pukul 10:00.",
+        schedule_entries=[
+            ScheduleEntryDraft(
+                customer_or_topic="Ibu Rina",
+                service_or_item="Katering 30 porsi",
+                scheduled_date="2026-12-09",
+                scheduled_time="10:00",
+                notes="Siapkan kemasan box",
+            )
+        ],
+    )
+
+    def fake_structured_factory(schema_cls: Any, temperature: float = 0.1) -> Any:
+        mock_runner = MagicMock()
+        if schema_cls is ExecutionPlan:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_plan)
+        elif schema_cls is PenjadwalOutput:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_penjadwal)
+        return mock_runner
+
+    class FakeChatLLM:
+        async def ainvoke(self, messages: Any) -> Any:
+            resp = MagicMock()
+            resp.content = "Draf jadwal booking katering Ibu Rina siap, silakan klik Setujui untuk menyimpan."
+            return resp
+
+    client = TestClient(app)
+    with (
+        patch("be_orchestrator.orchestrator.graph.get_chat_model", return_value=FakeChatLLM()),
+        patch("be_orchestrator.orchestrator.graph.get_structured_chat_model", side_effect=fake_structured_factory),
+        patch("be_orchestrator.agents.specialists.get_structured_chat_model", side_effect=fake_structured_factory),
+    ):
+        res = client.post(
+            "/api/v1/orchestrate",
+            json={
+                "business_id": fake_repo.business_id,
+                "message": "Tolong jadwalkan booking katering 30 porsi Ibu Rina besok jam 10 pagi",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert len(body["steps"]) == 1
+        assert body["steps"][0]["agent_code"] == "penjadwal_agent"
+        assert body["steps"][0]["status"] == "awaiting_approval"
+        assert len(body["pending_approvals"]) == 1
+
+        task_id = body["steps"][0]["task_id"]
+        decide_res = client.post(
+            f"/api/v1/tasks/{task_id}/decide",
+            json={"decision": "approve", "note": "Oke simpan jadwal"},
+        )
+        assert decide_res.status_code == 200
+        assert decide_res.json()["task"]["status"] == "completed"
+        assert len(getattr(fake_repo, "generated_docs", [])) == 1
+        assert "Ibu Rina" in fake_repo.generated_docs[0]["body"]
+
+    app.dependency_overrides.clear()
+
