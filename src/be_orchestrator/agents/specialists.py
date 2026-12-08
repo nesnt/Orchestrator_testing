@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -138,7 +139,7 @@ def _human_action_label(action: str | None) -> str:
     return _ACTION_LABELS.get((action or "").lower(), "perubahan stok")
 
 
-def _format_draft_mutations_desc(mutations: list[Any]) -> str:
+def _format_draft_mutations_desc(mutations: list[Any], *, include_numbers: bool = False) -> str:
     if len(mutations) > 3:
         actions = {getattr(m, "action", "") for m in mutations}
         if actions == {"delete_product"}:
@@ -146,10 +147,109 @@ def _format_draft_mutations_desc(mutations: list[Any]) -> str:
         if actions == {"create_product"}:
             return f"tambah {len(mutations)} produk baru ke daftar stok"
         return f"perubahan pada {len(mutations)} produk di daftar stok"
-    return ", ".join(
-        f"{_human_action_label(getattr(m, 'action', None))} '{getattr(m, 'product_name', '')}'"
-        for m in mutations
-    )
+
+    parts: list[str] = []
+    for m in mutations:
+        action = getattr(m, "action", None)
+        name = getattr(m, "product_name", "")
+        base = f"{_human_action_label(action)} '{name}'"
+        if not include_numbers:
+            parts.append(base)
+            continue
+
+        unit = getattr(m, "unit", None) or "pcs"
+        details: list[str] = []
+        price = getattr(m, "price", None)
+        cost_price = getattr(m, "cost_price", None)
+        stock_qty = getattr(m, "stock_qty", None)
+        qty_delta = getattr(m, "quantity_delta", None)
+        min_stock = getattr(m, "min_stock", None)
+        if price is not None:
+            details.append(f"Harga Jual: {_fmt_rp(price)}")
+        if cost_price is not None:
+            details.append(f"Harga Modal: {_fmt_rp(cost_price)}")
+        if stock_qty is not None:
+            details.append(f"Stok: {float(stock_qty):g} {unit}")
+        elif qty_delta is not None:
+            details.append(f"Jumlah: {float(qty_delta):g} {unit}")
+        if min_stock is not None:
+            details.append(f"Min: {float(min_stock):g} {unit}")
+
+        parts.append(f"{base} ({', '.join(details)})" if details else base)
+    return ", ".join(parts)
+
+
+_ESTIMATION_DELEGATION_RE = re.compile(
+    r"(perhitungan\s+kamu|perkiraan\s+kamu|estimasi\s+kamu|menurut\s+kamu|"
+    r"terserah\s*(kamu|aja|saja)?|isi\s+otomatis|isikan\s+saja|isi\s+saja|"
+    r"hitung\s+sendiri|kira[-\s]*kira\s+saja|bebas\s+saja|atur\s+saja|"
+    r"sesuai\s+rekomendasi|rekomendasi\s+kamu|kasih\s+harga\s+wajar)",
+    re.IGNORECASE,
+)
+
+
+def _extract_numbers_in_text(text: str) -> set[float]:
+    nums: set[float] = set()
+    for match in re.finditer(r"(\d+(?:[.,]\d{3})+|\d+(?:[.,]\d+)?)\s*(rb|ribu|k|jt|juta)?", text, re.IGNORECASE):
+        raw_num = match.group(1)
+        suffix = (match.group(2) or "").lower()
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", raw_num):
+            cleaned = raw_num.replace(".", "")
+        elif re.fullmatch(r"\d{1,3}(?:,\d{3})+", raw_num):
+            cleaned = raw_num.replace(",", "")
+        else:
+            cleaned = raw_num.replace(",", ".")
+        try:
+            val = float(cleaned)
+        except ValueError:
+            continue
+        if suffix in {"rb", "ribu", "k"}:
+            val *= 1_000
+        elif suffix in {"jt", "juta"}:
+            val *= 1_000_000
+        nums.add(val)
+    return nums
+
+
+def _is_stock_mutation_ai_estimated(
+    gudang_out: GudangOutput, user_message: str, mut_list: list[dict[str, Any]]
+) -> bool:
+    if getattr(gudang_out, "uses_estimated_values", False):
+        return True
+    if not _ESTIMATION_DELEGATION_RE.search(user_message or ""):
+        return False
+
+    explicit_nums = _extract_numbers_in_text(user_message or "")
+    for mut in mut_list:
+        for key in ("price", "cost_price", "stock_qty", "min_stock", "quantity_delta"):
+            val = mut.get(key)
+            if val is None:
+                continue
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                continue
+            if not any(abs(fval - n) < 1e-6 for n in explicit_nums):
+                return True
+    return False
+
+
+def _is_kasir_amount_ai_estimated(
+    extraction: Any,
+    user_message: str,
+    receipt_image_b64: str | None,
+) -> bool:
+    if getattr(extraction, "uses_estimated_amount", False):
+        return True
+    if receipt_image_b64:
+        return False
+    if not _ESTIMATION_DELEGATION_RE.search(user_message or ""):
+        return False
+    explicit_nums = _extract_numbers_in_text(user_message or "")
+    amt = float(getattr(extraction, "total_amount", 0) or 0)
+    if amt > 0 and not any(abs(amt - n) < 1e-6 for n in explicit_nums):
+        return True
+    return False
 
 
 def _human_txn_label(txn_type: str | None) -> str:
@@ -360,19 +460,30 @@ async def run_kasir_agent(
                 "data": clarification_data,
             }
 
-        if autonomy_mode == "ask_first":
+        is_kasir_estimated = _is_kasir_amount_ai_estimated(
+            extraction, user_message, receipt_image_b64
+        )
+        if is_kasir_estimated or autonomy_mode == "ask_first":
             txn_label = _human_txn_label(extraction.transaction_type)
-            summary = (
-                f"Saya sudah menyiapkan draf pencatatan {txn_label} sebesar "
-                f"{_fmt_rp(extraction.total_amount)} ({extraction.description}), menunggu persetujuan Anda."
-            )
+            if is_kasir_estimated:
+                summary = (
+                    f"Usulan perkiraan transaksi AI (belum disimpan ke kas): pencatatan {txn_label} sebesar "
+                    f"{_fmt_rp(extraction.total_amount)} ({extraction.description}). "
+                    "Silakan tekan Setujui jika sesuai, atau Tolak untuk mengisi nominal pasti."
+                )
+            else:
+                summary = (
+                    f"Saya sudah menyiapkan draf pencatatan {txn_label} sebesar "
+                    f"{_fmt_rp(extraction.total_amount)} ({extraction.description}), menunggu persetujuan Anda."
+                )
+            draft_payload = {**payload_data, "is_ai_estimated": is_kasir_estimated}
             await asyncio.to_thread(
                 repo.update_agent_task,
                 task_id,
                 "awaiting_approval",
                 summary,
                 None,
-                payload_data,
+                draft_payload,
             )
             await event_bus.emit(
                 Event3D(
@@ -384,7 +495,7 @@ async def run_kasir_agent(
                     room_node=room_node,
                     state="waiting_approval",
                     message=summary,
-                    payload={"task_id": task_id, "action": "create_transaction", "draft": payload_data},
+                    payload={"task_id": task_id, "action": "create_transaction", "draft": draft_payload},
                 ),
                 repo=repo,
                 current_task_id=task_id,
@@ -394,7 +505,7 @@ async def run_kasir_agent(
                 "status": "awaiting_approval",
                 "requires_approval": True,
                 "summary": summary,
-                "data": payload_data,
+                "data": draft_payload,
             }
 
         # Mode allow_all: langsung simpan ke public.transactions (+ trigger stok)
@@ -663,7 +774,10 @@ async def run_gudang_agent(
                         "(isi `product_name`, `stock_qty` stok awal bila disebut user atau `null` jika tidak disebut, "
                         "`min_stock` bila disebut user atau `null`, `price` harga jual Rp bila disebut user atau `null`, "
                         "`cost_price` harga modal/HPP bila disebut, `unit` seperti pcs/cup/porsi/bungkus/botol/gram/kg/liter/ml). "
-                        "PENTING: JANGAN mengarang atau mengisi angka default sendiri jika user tidak menyebutkan harga atau jumlah stok—biarkan `null`!\n"
+                        "PENTING: JANGAN mengarang atau mengisi angka default sendiri jika user tidak menyebutkan harga atau jumlah stok—biarkan `null`! "
+                        "Namun jika user SECARA EKSPLISIT meminta kamu memperkirakan/menghitung sendiri angkanya "
+                        "(misalnya 'sesuai perhitungan kamu', 'perkirakan saja', 'terserah kamu'), set `uses_estimated_values=True` "
+                        "dan isi usulan angka yang wajar pada `mutations` (sistem akan meminta konfirmasi Setuju/Tolak pemilik sebelum menyimpan).\n"
                         "   - Menambah jumlah stok barang yang sudah ada (mis. 'tambah stok X 5 biji') -> `action='add_stock'`, isi `quantity_delta`.\n"
                         "   - Mengurangi stok barang rusak/terpakai -> `action='reduce_stock'`, isi `quantity_delta`.\n"
                         "   - Mengubah angka stok eksak, harga jual, HPP, batas minimum, atau nama barang -> `action='update_product'`.\n"
@@ -763,18 +877,30 @@ async def run_gudang_agent(
                     "data": clarification_data,
                 }
 
-            if autonomy_mode == "ask_first":
-                draft_desc = _format_draft_mutations_desc(gudang_out.mutations)
-                summary = (
-                    f"Saya sudah menyiapkan draf {draft_desc}, silakan konfirmasi jika ingin langsung disimpan."
+            is_ai_estimated = _is_stock_mutation_ai_estimated(
+                gudang_out, user_message, mut_list
+            )
+            if is_ai_estimated or autonomy_mode == "ask_first":
+                draft_desc = _format_draft_mutations_desc(
+                    gudang_out.mutations, include_numbers=True
                 )
+                if is_ai_estimated:
+                    summary = (
+                        f"Usulan perkiraan AI (belum disimpan ke inventaris): {draft_desc}. "
+                        "Silakan tekan Setujui jika angka rekomendasi ini sesuai, atau Tolak untuk mengisi angka sendiri."
+                    )
+                else:
+                    summary = (
+                        f"Saya sudah menyiapkan draf {draft_desc}, silakan konfirmasi jika ingin langsung disimpan."
+                    )
+                draft_data = {**out_dict, "is_ai_estimated": is_ai_estimated}
                 await asyncio.to_thread(
                     repo.update_agent_task,
                     task_id,
                     "awaiting_approval",
                     summary,
                     None,
-                    out_dict,
+                    draft_data,
                 )
                 await event_bus.emit(
                     Event3D(
@@ -786,7 +912,7 @@ async def run_gudang_agent(
                         room_node=room_node,
                         state="waiting_approval",
                         message=summary,
-                        payload={"task_id": task_id, "action": "update_stock", "draft": out_dict},
+                        payload={"task_id": task_id, "action": "update_stock", "draft": draft_data},
                     ),
                     repo=repo,
                     current_task_id=task_id,
@@ -796,7 +922,7 @@ async def run_gudang_agent(
                     "status": "awaiting_approval",
                     "requires_approval": True,
                     "summary": summary,
-                    "data": out_dict,
+                    "data": draft_data,
                 }
 
             # Mode allow_all -> langsung eksekusi ke public.products di Supabase!

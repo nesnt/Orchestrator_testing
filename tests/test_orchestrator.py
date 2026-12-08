@@ -1101,3 +1101,85 @@ def test_gudang_hitl_approval_records_stock_movement_and_reject_note() -> None:
     assert inserted_rows[0]["movement_type"] == "in"
 
     app.dependency_overrides.clear()
+
+
+def test_gudang_ai_estimated_values_require_approval_even_in_allow_all() -> None:
+    fake_repo = FakeBusinessRepo(autonomy_mode="allow_all")
+    initial_product_count = len(fake_repo.products)
+    app.dependency_overrides[get_repo] = lambda: fake_repo
+
+    fake_plan = ExecutionPlan(
+        goal_summary="Siapkan rekomendasi harga dan stok Croissant Keju",
+        steps=[
+            PlannedStep(
+                step_number=1,
+                agent_code="gudang_agent",
+                task_title="Tambah produk Croissant Keju",
+                instruction="Hitung estimasi harga dan stok awal untuk Croissant Keju",
+                reason="User meminta perhitungan AI",
+            )
+        ],
+    )
+    fake_gudang_estimated = GudangOutput(
+        intent="direct_mutation",
+        summary="Usulan Croissant Keju harga Rp 22.000, stok 20 pcs, min 5 pcs.",
+        uses_estimated_values=False,  # Sengaja False untuk uji guard deterministik juga!
+        mutations=[
+            StockMutationItem(
+                action="create_product",
+                product_name="Croissant Keju",
+                price=22000,
+                stock_qty=20,
+                min_stock=5,
+                unit="pcs",
+            )
+        ],
+    )
+
+    def fake_structured_factory(schema_cls: Any, temperature: float = 0.1) -> Any:
+        mock_runner = MagicMock()
+        if schema_cls is ExecutionPlan:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_plan)
+        elif schema_cls is GudangOutput:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_gudang_estimated)
+        return mock_runner
+
+    class FakeChatLLM:
+        async def ainvoke(self, messages: Any) -> Any:
+            resp = MagicMock()
+            resp.content = "Saya mengusulkan Croissant Keju dengan harga jual Rp 22.000, stok 20 pcs, min 5 pcs. Tekan Setujui untuk menyimpan."
+            return resp
+
+    client = TestClient(app)
+    with (
+        patch("be_orchestrator.orchestrator.graph.get_chat_model", return_value=FakeChatLLM()),
+        patch("be_orchestrator.orchestrator.graph.get_structured_chat_model", side_effect=fake_structured_factory),
+        patch("be_orchestrator.agents.specialists.get_structured_chat_model", side_effect=fake_structured_factory),
+    ):
+        res = client.post(
+            "/api/v1/orchestrate",
+            json={
+                "business_id": fake_repo.business_id,
+                "message": "oke isi sesuai perhitungan kamu saja",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        # Tidak langsung masuk DB walau autonomy_mode == allow_all
+        assert len(fake_repo.products) == initial_product_count
+        assert body["steps"][0]["status"] == "awaiting_approval"
+        assert body["steps"][0]["requires_approval"] is True
+        assert "Rp 22.000" in body["steps"][0]["summary"]
+        assert len(body["pending_approvals"]) == 1
+
+        # Baru masuk DB setelah pemilik menekan Setujui
+        task_id = body["pending_approvals"][0]["task_id"]
+        approve_res = client.post(
+            f"/api/v1/tasks/{task_id}/decide",
+            json={"decision": "approve"},
+        )
+        assert approve_res.status_code == 200
+        assert len(fake_repo.products) == initial_product_count + 1
+        assert any(p["name"] == "Croissant Keju" for p in fake_repo.products)
+
+    app.dependency_overrides.clear()

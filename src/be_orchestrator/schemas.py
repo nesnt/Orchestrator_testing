@@ -113,6 +113,12 @@ class KasirExtraction(BaseModel):
         default_factory=list,
         description="Daftar item spesifik jika merupakan penjualan produk toko",
     )
+    uses_estimated_amount: bool = Field(
+        default=False,
+        description=(
+            "Set True jika total_amount bukan angka pasti dari user/nota melainkan perkiraan atau hitungan sendiri oleh AI."
+        ),
+    )
     confidence_note: str = Field(default="")
 
 
@@ -189,6 +195,13 @@ class GudangOutput(BaseModel):
     mutations: list[StockMutationItem] = Field(
         default_factory=list,
         description="Daftar aksi perubahan langsung ke tabel products saat intent == direct_mutation",
+    )
+    uses_estimated_values: bool = Field(
+        default=False,
+        description=(
+            "Set True jika ada angka harga jual, harga modal, stok awal, perubahan stok, atau batas minimum "
+            "yang diperkirakan/dihitung sendiri oleh AI karena user meminta AI memperkirakan (misal 'sesuai perhitungan kamu')."
+        ),
     )
     needs_restock: bool = False
     supplier_message_draft: str = Field(
