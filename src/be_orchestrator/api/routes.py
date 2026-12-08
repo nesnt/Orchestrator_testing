@@ -90,6 +90,7 @@ async def toggle_agent(
                 room_node=updated["room_node"],
                 state="idle" if body.is_active else "done",
                 message=f"{updated['name']} {'diaktifkan' if body.is_active else 'dinonaktifkan'}.",
+                payload={"is_active": body.is_active},
             )
         )
         return updated

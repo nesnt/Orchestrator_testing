@@ -33,6 +33,49 @@ from be_orchestrator.ws.event_bus import event_bus
 
 ASSETS_DIR = Path("generated_assets")
 
+
+async def _fail_agent_task(
+    *,
+    run_id: str,
+    business_id: str,
+    agent_code: str,
+    agent_id: int,
+    room_node: str,
+    task_id: str,
+    exc: Exception,
+    repo: BusinessRepository,
+) -> None:
+    err_text = str(exc).strip() or exc.__class__.__name__
+    summary = f"Tugas gagal diproses: {err_text}"
+    try:
+        await asyncio.to_thread(
+            repo.update_agent_task,
+            task_id,
+            "failed",
+            summary,
+            err_text,
+        )
+    except Exception:
+        pass
+    try:
+        await event_bus.emit(
+            Event3D(
+                run_id=run_id,
+                business_id=business_id,
+                type="agent.state_changed",
+                agent_code=agent_code,
+                agent_id=agent_id,
+                room_node=room_node,
+                state="error",
+                message=summary,
+                payload={"task_id": task_id, "error": err_text},
+            ),
+            repo=repo,
+            current_task_id=task_id,
+        )
+    except Exception:
+        pass
+
 TONE_GUIDANCE: dict[str, str] = {
     "friendly": "ramah, hangat, sopan, dan mudah dipahami",
     "casual": "santai, akrab, dan ringan seperti rekan kerja harian",
@@ -244,50 +287,140 @@ async def run_kasir_agent(
         current_task_id=task_id,
     )
 
-    extraction = await asyncio.to_thread(
-        extract_receipt_multimodal,
-        f"Instruksi Manager: {instruction}\nPesan User: {user_message}\nKonteks Sebelumnya: {shared_context}",
-        products_txt,
-        categories_txt,
-        receipt_image_b64,
-        receipt_mime_type,
-    )
-    payload_data = extraction.model_dump()
+    try:
+        extraction = await asyncio.to_thread(
+            extract_receipt_multimodal,
+            f"Instruksi Manager: {instruction}\nPesan User: {user_message}\nKonteks Sebelumnya: {shared_context}",
+            products_txt,
+            categories_txt,
+            receipt_image_b64,
+            receipt_mime_type,
+        )
+        payload_data = extraction.model_dump()
 
-    txn_errors = validate_transaction_input(
-        amount=extraction.total_amount,
-        description=extraction.description,
-        transaction_date=extraction.transaction_date,
-    )
-    if txn_errors:
-        warning = format_validation_warning(txn_errors, context="transaksi keuangan")
-        clarification_data = {
-            "needs_clarification": True,
-            "validation_errors": txn_errors,
-            "clarification_form": {
-                "kind": "keuangan",
-                "action": "create_transaction",
-                "errors": txn_errors,
-                "prefill": {
-                    "transaction_type": extraction.transaction_type,
-                    "total_amount": (
-                        extraction.total_amount
-                        if extraction.total_amount and extraction.total_amount > 0
-                        else None
-                    ),
-                    "description": extraction.description or "",
-                    "category_name": extraction.category_name or "",
-                    "transaction_date": extraction.transaction_date or "",
+        txn_errors = validate_transaction_input(
+            amount=extraction.total_amount,
+            description=extraction.description,
+            transaction_date=extraction.transaction_date,
+        )
+        if txn_errors:
+            warning = format_validation_warning(txn_errors, context="transaksi keuangan")
+            clarification_data = {
+                "needs_clarification": True,
+                "validation_errors": txn_errors,
+                "clarification_form": {
+                    "kind": "keuangan",
+                    "action": "create_transaction",
+                    "errors": txn_errors,
+                    "prefill": {
+                        "transaction_type": extraction.transaction_type,
+                        "total_amount": (
+                            extraction.total_amount
+                            if extraction.total_amount and extraction.total_amount > 0
+                            else None
+                        ),
+                        "description": extraction.description or "",
+                        "category_name": extraction.category_name or "",
+                        "transaction_date": extraction.transaction_date or "",
+                    },
                 },
-            },
-        }
+            }
+            await asyncio.to_thread(
+                repo.update_agent_task,
+                task_id,
+                "failed",
+                warning,
+                None,
+                clarification_data,
+            )
+            await event_bus.emit(
+                Event3D(
+                    run_id=run_id,
+                    business_id=business_id,
+                    type="agent.state_changed",
+                    agent_code="kasir_agent",
+                    agent_id=agent_id,
+                    room_node=room_node,
+                    state="idle",
+                    message=warning,
+                    payload={
+                        "task_id": task_id,
+                        "needs_clarification": True,
+                        "validation_errors": txn_errors,
+                    },
+                ),
+                repo=repo,
+                current_task_id=task_id,
+            )
+            return {
+                "task_id": task_id,
+                "status": "needs_clarification",
+                "requires_approval": False,
+                "summary": warning,
+                "data": clarification_data,
+            }
+
+        if autonomy_mode == "ask_first":
+            txn_label = _human_txn_label(extraction.transaction_type)
+            summary = (
+                f"Saya sudah menyiapkan draf pencatatan {txn_label} sebesar "
+                f"{_fmt_rp(extraction.total_amount)} ({extraction.description}), menunggu persetujuan Anda."
+            )
+            await asyncio.to_thread(
+                repo.update_agent_task,
+                task_id,
+                "awaiting_approval",
+                summary,
+                None,
+                payload_data,
+            )
+            await event_bus.emit(
+                Event3D(
+                    run_id=run_id,
+                    business_id=business_id,
+                    type="approval.required",
+                    agent_code="kasir_agent",
+                    agent_id=agent_id,
+                    room_node=room_node,
+                    state="waiting_approval",
+                    message=summary,
+                    payload={"task_id": task_id, "action": "create_transaction", "draft": payload_data},
+                ),
+                repo=repo,
+                current_task_id=task_id,
+            )
+            return {
+                "task_id": task_id,
+                "status": "awaiting_approval",
+                "requires_approval": True,
+                "summary": summary,
+                "data": payload_data,
+            }
+
+        # Mode allow_all: langsung simpan ke public.transactions (+ trigger stok)
+        recorded = await asyncio.to_thread(
+            repo.record_transaction,
+            business_id,
+            extraction.transaction_type,
+            extraction.total_amount,
+            extraction.description,
+            extraction.category_name,
+            extraction.transaction_date,
+            task_id,
+            [i.model_dump() for i in extraction.items],
+        )
+        txn_label = _human_txn_label(extraction.transaction_type)
+        summary = (
+            f"Catatan {txn_label} sebesar {_fmt_rp(extraction.total_amount)} "
+            f"('{extraction.description}') sudah berhasil disimpan ke buku kas."
+        )
         await asyncio.to_thread(
             repo.update_agent_task,
             task_id,
             "completed",
-            warning,
+            summary,
             None,
-            clarification_data,
+            {**payload_data, "recorded_transaction_id": recorded["transaction"]["id"]},
         )
         await event_bus.emit(
             Event3D(
@@ -297,104 +430,31 @@ async def run_kasir_agent(
                 agent_code="kasir_agent",
                 agent_id=agent_id,
                 room_node=room_node,
-                state="idle",
-                message=warning,
-                payload={"task_id": task_id, "validation_errors": txn_errors},
-            ),
-            repo=repo,
-            current_task_id=task_id,
-        )
-        return {
-            "task_id": task_id,
-            "status": "needs_clarification",
-            "requires_approval": False,
-            "summary": warning,
-            "data": clarification_data,
-        }
-
-    if autonomy_mode == "ask_first":
-        txn_label = _human_txn_label(extraction.transaction_type)
-        summary = (
-            f"Saya sudah menyiapkan draf pencatatan {txn_label} sebesar "
-            f"{_fmt_rp(extraction.total_amount)} ({extraction.description}), menunggu persetujuan Anda."
-        )
-        await asyncio.to_thread(
-            repo.update_agent_task,
-            task_id,
-            "awaiting_approval",
-            summary,
-            None,
-            payload_data,
-        )
-        await event_bus.emit(
-            Event3D(
-                run_id=run_id,
-                business_id=business_id,
-                type="approval.required",
-                agent_code="kasir_agent",
-                agent_id=agent_id,
-                room_node=room_node,
-                state="waiting_approval",
+                state="done",
                 message=summary,
-                payload={"task_id": task_id, "action": "create_transaction", "draft": payload_data},
+                payload={"task_id": task_id, "transaction_id": recorded["transaction"]["id"]},
             ),
             repo=repo,
-            current_task_id=task_id,
         )
         return {
             "task_id": task_id,
-            "status": "awaiting_approval",
-            "requires_approval": True,
+            "status": "completed",
+            "requires_approval": False,
             "summary": summary,
-            "data": payload_data,
+            "data": {**payload_data, "recorded": recorded},
         }
-
-    # Mode allow_all: langsung simpan ke public.transactions (+ trigger stok)
-    recorded = await asyncio.to_thread(
-        repo.record_transaction,
-        business_id,
-        extraction.transaction_type,
-        extraction.total_amount,
-        extraction.description,
-        extraction.category_name,
-        extraction.transaction_date,
-        task_id,
-        [i.model_dump() for i in extraction.items],
-    )
-    txn_label = _human_txn_label(extraction.transaction_type)
-    summary = (
-        f"Catatan {txn_label} sebesar {_fmt_rp(extraction.total_amount)} "
-        f"('{extraction.description}') sudah berhasil disimpan ke buku kas."
-    )
-    await asyncio.to_thread(
-        repo.update_agent_task,
-        task_id,
-        "completed",
-        summary,
-        None,
-        {**payload_data, "recorded_transaction_id": recorded["transaction"]["id"]},
-    )
-    await event_bus.emit(
-        Event3D(
+    except Exception as exc:
+        await _fail_agent_task(
             run_id=run_id,
             business_id=business_id,
-            type="agent.state_changed",
             agent_code="kasir_agent",
             agent_id=agent_id,
             room_node=room_node,
-            state="done",
-            message=summary,
-            payload={"task_id": task_id, "transaction_id": recorded["transaction"]["id"]},
-        ),
-        repo=repo,
-    )
-    return {
-        "task_id": task_id,
-        "status": "completed",
-        "requires_approval": False,
-        "summary": summary,
-        "data": {**payload_data, "recorded": recorded},
-    }
+            task_id=task_id,
+            exc=exc,
+            repo=repo,
+        )
+        raise
 
 
 # ============================================================================
@@ -443,69 +503,82 @@ async def run_akuntan_agent(
         current_task_id=task_id,
     )
 
-    txns = await asyncio.to_thread(repo.get_recent_transactions, business_id, 30)
-    stats = _format_transactions_summary(txns)
+    try:
+        txns = await asyncio.to_thread(repo.get_recent_transactions, business_id, 30)
+        stats = _format_transactions_summary(txns)
 
-    llm = get_chat_model(temperature=0.2)
-    resp = await llm.ainvoke(
-        [
-            SystemMessage(
-                content=(
-                    f"Kamu adalah Agen Akuntan UMKM profesional dengan gaya bahasa {describe_agent_tone(tone)}. "
-                    "Susun ringkasan laporan keuangan harian dan 7 hari terakhir secara akurat "
-                    "berdasarkan angka nyata dari database berikut."
-                )
+        llm = get_chat_model(temperature=0.2)
+        resp = await llm.ainvoke(
+            [
+                SystemMessage(
+                    content=(
+                        f"Kamu adalah Agen Akuntan UMKM profesional dengan gaya bahasa {describe_agent_tone(tone)}. "
+                        "Susun ringkasan laporan keuangan harian dan 7 hari terakhir secara akurat "
+                        "berdasarkan angka nyata dari database berikut."
+                    )
+                ),
+                HumanMessage(
+                    content=(
+                        f"Instruksi: {instruction}\nPertanyaan User: {user_message}\n"
+                        f"Konteks Agent Lain: {shared_context}\n\n"
+                        f"Rekap Hari Ini: Pemasukan {_fmt_rp(stats['income_today'])}, "
+                        f"Pengeluaran {_fmt_rp(stats['expense_today'])}, Arus Kas Bersih {_fmt_rp(stats['net_today'])}\n"
+                        f"Rekap 7 Hari Terakhir: Pemasukan {_fmt_rp(stats['income_7d'])}, "
+                        f"Pengeluaran {_fmt_rp(stats['expense_7d'])}, Arus Kas Bersih {_fmt_rp(stats['net_7d'])}\n"
+                        f"Rincian per Kategori (30 hari): {stats['by_category']}\n"
+                        f"Daftar Transaksi Terbaru:\n{stats['recent_lines']}"
+                    )
+                ),
+            ]
+        )
+        report_body = extract_text_content(resp.content)
+        saved_doc = await asyncio.to_thread(
+            repo.save_generated_content,
+            business_id,
+            agent_id,
+            task_id,
+            "report",
+            "Laporan Keuangan Akuntan",
+            report_body,
+        )
+        summary = (
+            f"Laporan keuangan selesai: Arus kas bersih 7 hari {_fmt_rp(stats['net_7d'])} "
+            f"(Pemasukan {_fmt_rp(stats['income_7d'])} vs Pengeluaran {_fmt_rp(stats['expense_7d'])})."
+        )
+        await asyncio.to_thread(repo.update_agent_task, task_id, "completed", summary)
+        await event_bus.emit(
+            Event3D(
+                run_id=run_id,
+                business_id=business_id,
+                type="artifact.created",
+                agent_code="akuntan_agent",
+                agent_id=agent_id,
+                room_node=room_node,
+                state="done",
+                message=summary,
+                payload={"task_id": task_id, "content_id": saved_doc["id"], "type": "report"},
             ),
-            HumanMessage(
-                content=(
-                    f"Instruksi: {instruction}\nPertanyaan User: {user_message}\n"
-                    f"Konteks Agent Lain: {shared_context}\n\n"
-                    f"Rekap Hari Ini: Pemasukan {_fmt_rp(stats['income_today'])}, "
-                    f"Pengeluaran {_fmt_rp(stats['expense_today'])}, Arus Kas Bersih {_fmt_rp(stats['net_today'])}\n"
-                    f"Rekap 7 Hari Terakhir: Pemasukan {_fmt_rp(stats['income_7d'])}, "
-                    f"Pengeluaran {_fmt_rp(stats['expense_7d'])}, Arus Kas Bersih {_fmt_rp(stats['net_7d'])}\n"
-                    f"Rincian per Kategori (30 hari): {stats['by_category']}\n"
-                    f"Daftar Transaksi Terbaru:\n{stats['recent_lines']}"
-                )
-            ),
-        ]
-    )
-    report_body = extract_text_content(resp.content)
-    saved_doc = await asyncio.to_thread(
-        repo.save_generated_content,
-        business_id,
-        agent_id,
-        task_id,
-        "report",
-        "Laporan Keuangan Akuntan",
-        report_body,
-    )
-    summary = (
-        f"Laporan keuangan selesai: Arus kas bersih 7 hari {_fmt_rp(stats['net_7d'])} "
-        f"(Pemasukan {_fmt_rp(stats['income_7d'])} vs Pengeluaran {_fmt_rp(stats['expense_7d'])})."
-    )
-    await asyncio.to_thread(repo.update_agent_task, task_id, "completed", summary)
-    await event_bus.emit(
-        Event3D(
+            repo=repo,
+        )
+        return {
+            "task_id": task_id,
+            "status": "completed",
+            "requires_approval": False,
+            "summary": summary,
+            "data": {"metrics": stats, "report": report_body, "content_id": saved_doc["id"]},
+        }
+    except Exception as exc:
+        await _fail_agent_task(
             run_id=run_id,
             business_id=business_id,
-            type="artifact.created",
             agent_code="akuntan_agent",
             agent_id=agent_id,
             room_node=room_node,
-            state="done",
-            message=summary,
-            payload={"task_id": task_id, "content_id": saved_doc["id"], "type": "report"},
-        ),
-        repo=repo,
-    )
-    return {
-        "task_id": task_id,
-        "status": "completed",
-        "requires_approval": False,
-        "summary": summary,
-        "data": {"metrics": stats, "report": report_body, "content_id": saved_doc["id"]},
-    }
+            task_id=task_id,
+            exc=exc,
+            repo=repo,
+        )
+        raise
 
 
 def _format_stock_mutation_summary(mut_res: dict[str, Any], fallback: str = "") -> str:
@@ -574,121 +647,199 @@ async def run_gudang_agent(
         current_task_id=task_id,
     )
 
-    products = await asyncio.to_thread(repo.get_products, business_id)
-    products_txt = _format_products_for_prompt(products)
+    try:
+        products = await asyncio.to_thread(repo.get_products, business_id)
+        products_txt = _format_products_for_prompt(products)
 
-    llm = get_structured_chat_model(GudangOutput, temperature=0.1)
-    gudang_out: GudangOutput = await llm.ainvoke(
-        [
-            SystemMessage(
-                content=(
-                    f"Kamu adalah Agen Gudang & Inventaris Menu untuk usaha '{business_name}'.\n"
-                    "Tentukan `intent` secara presisi dari perintah user:\n"
-                    "1. `direct_mutation`: Gunakan jika user meminta:\n"
-                    "   - Menambah menu baru / produk baru / barang baru -> `action='create_product'` "
-                    "(isi `product_name`, `stock_qty` stok awal bila disebut user atau `null` jika tidak disebut, "
-                    "`min_stock` bila disebut user atau `null`, `price` harga jual Rp bila disebut user atau `null`, "
-                    "`cost_price` harga modal/HPP bila disebut, `unit` seperti pcs/cup/porsi/bungkus/botol/gram/kg/liter/ml). "
-                    "PENTING: JANGAN mengarang atau mengisi angka default sendiri jika user tidak menyebutkan harga atau jumlah stok—biarkan `null`!\n"
-                    "   - Menambah jumlah stok barang yang sudah ada (mis. 'tambah stok X 5 biji') -> `action='add_stock'`, isi `quantity_delta`.\n"
-                    "   - Mengurangi stok barang rusak/terpakai -> `action='reduce_stock'`, isi `quantity_delta`.\n"
-                    "   - Mengubah angka stok eksak, harga jual, HPP, batas minimum, atau nama barang -> `action='update_product'`.\n"
-                    "   - Menghapus barang/menu dari stok -> `action='delete_product'`.\n"
-                    "   PENTING untuk `direct_mutation`:\n"
-                    "   - JANGAN mencampur produk lain yang tidak diminta user ke dalam `mutations` atau `restock_items`!\n"
-                    "   - Set `needs_restock=False` dan kosongkan `restock_items`.\n"
-                    "   - Jika user berkata 'tambah stok barang X biji' tanpa menyebut nama barang dan di Data Stok hanya ada 1 produk, gunakan nama produk tunggal tersebut. "
-                    "Namun jika ada >1 produk dan tidak jelas produk mana yang dimaksud, pilih `intent='info_only'` dan tanyakan nama produknya di `summary`.\n"
-                    "2. `audit_po`: Gunakan HANYA jika user meminta mengecek/mengaudit stok menipis atau membuat draf PO pesanan ke supplier. "
-                    "Periksa produk dengan [STOK MENIPIS!] atau stok 0, isi `needs_restock=True`, `restock_items`, dan `supplier_message_draft`.\n"
-                    "3. `info_only`: Gunakan jika user hanya bertanya daftar/jumlah stok tanpa mengubah data."
-                )
-            ),
-            HumanMessage(
-                content=(
-                    f"Instruksi Manager: {instruction}\nPesan Asli User: {user_message}\n"
-                    f"Konteks Agent Lain: {shared_context}\n\n"
-                    f"Data Stok Saat Ini ({len(products)} produk):\n{products_txt}"
-                )
-            ),
-        ]
-    )
-    out_dict = gudang_out.model_dump()
+        llm = get_structured_chat_model(GudangOutput, temperature=0.1)
+        gudang_out: GudangOutput = await llm.ainvoke(
+            [
+                SystemMessage(
+                    content=(
+                        f"Kamu adalah Agen Gudang & Inventaris Menu untuk usaha '{business_name}'.\n"
+                        "Tentukan `intent` secara presisi dari perintah user:\n"
+                        "1. `direct_mutation`: Gunakan jika user meminta:\n"
+                        "   - Menambah menu baru / produk baru / barang baru -> `action='create_product'` "
+                        "(isi `product_name`, `stock_qty` stok awal bila disebut user atau `null` jika tidak disebut, "
+                        "`min_stock` bila disebut user atau `null`, `price` harga jual Rp bila disebut user atau `null`, "
+                        "`cost_price` harga modal/HPP bila disebut, `unit` seperti pcs/cup/porsi/bungkus/botol/gram/kg/liter/ml). "
+                        "PENTING: JANGAN mengarang atau mengisi angka default sendiri jika user tidak menyebutkan harga atau jumlah stok—biarkan `null`!\n"
+                        "   - Menambah jumlah stok barang yang sudah ada (mis. 'tambah stok X 5 biji') -> `action='add_stock'`, isi `quantity_delta`.\n"
+                        "   - Mengurangi stok barang rusak/terpakai -> `action='reduce_stock'`, isi `quantity_delta`.\n"
+                        "   - Mengubah angka stok eksak, harga jual, HPP, batas minimum, atau nama barang -> `action='update_product'`.\n"
+                        "   - Menghapus barang/menu dari stok -> `action='delete_product'`.\n"
+                        "   PENTING untuk `direct_mutation`:\n"
+                        "   - JANGAN mencampur produk lain yang tidak diminta user ke dalam `mutations` atau `restock_items`!\n"
+                        "   - Set `needs_restock=False` dan kosongkan `restock_items`.\n"
+                        "   - Jika user berkata 'tambah stok barang X biji' tanpa menyebut nama barang dan di Data Stok hanya ada 1 produk, gunakan nama produk tunggal tersebut. "
+                        "Namun jika ada >1 produk dan tidak jelas produk mana yang dimaksud, pilih `intent='info_only'` dan tanyakan nama produknya di `summary`.\n"
+                        "2. `audit_po`: Gunakan HANYA jika user meminta mengecek/mengaudit stok menipis atau membuat draf PO pesanan ke supplier. "
+                        "Periksa produk dengan [STOK MENIPIS!] atau stok 0, isi `needs_restock=True`, `restock_items`, dan `supplier_message_draft`.\n"
+                        "3. `info_only`: Gunakan jika user hanya bertanya daftar/jumlah stok tanpa mengubah data."
+                    )
+                ),
+                HumanMessage(
+                    content=(
+                        f"Instruksi Manager: {instruction}\nPesan Asli User: {user_message}\n"
+                        f"Konteks Agent Lain: {shared_context}\n\n"
+                        f"Data Stok Saat Ini ({len(products)} produk):\n{products_txt}"
+                    )
+                ),
+            ]
+        )
+        out_dict = gudang_out.model_dump()
 
-    # JALUR 1: Mutasi langsung menu / stok oleh pemilik usaha
-    if gudang_out.intent == "direct_mutation" and gudang_out.mutations:
-        mut_list = [m.model_dump() for m in gudang_out.mutations]
-        stock_errors = validate_stock_mutations(mut_list, existing_products=products)
-        if stock_errors:
-            warning = format_validation_warning(stock_errors, context="stok barang")
-            first_mut = mut_list[0]
-            raw_action = str(first_mut.get("action") or "create_product").lower()
-            raw_name = str(first_mut.get("product_name") or "").strip()
-            is_unmatched_new = (
-                raw_action in {"add_stock", "update_product"}
-                and bool(raw_name)
-                and _match_existing_product(products, raw_name) is None
-            )
-            form_action = "create_product" if is_unmatched_new else raw_action
-            eff_stock_qty = (
-                first_mut.get("stock_qty")
-                if first_mut.get("stock_qty") is not None
-                else (first_mut.get("quantity_delta") if is_unmatched_new else None)
-            )
-            clarification_data = {
-                "needs_clarification": True,
-                "validation_errors": stock_errors,
-                "clarification_form": {
-                    "kind": "stok",
-                    "action": form_action,
-                    "errors": stock_errors,
-                    "prefill": {
-                        "product_name": raw_name,
-                        "new_name": first_mut.get("new_name") or "",
-                        "price": first_mut.get("price"),
-                        "cost_price": first_mut.get("cost_price"),
-                        "stock_qty": eff_stock_qty,
-                        "min_stock": first_mut.get("min_stock"),
-                        "quantity_delta": first_mut.get("quantity_delta"),
-                        "unit": first_mut.get("unit") or "pcs",
+        # JALUR 1: Mutasi langsung menu / stok oleh pemilik usaha
+        if gudang_out.intent == "direct_mutation" and gudang_out.mutations:
+            mut_list = [m.model_dump() for m in gudang_out.mutations]
+            stock_errors = validate_stock_mutations(mut_list, existing_products=products)
+            if stock_errors:
+                warning = format_validation_warning(stock_errors, context="stok barang")
+                first_mut = mut_list[0]
+                raw_action = str(first_mut.get("action") or "create_product").lower()
+                raw_name = str(first_mut.get("product_name") or "").strip()
+                is_unmatched_new = (
+                    raw_action in {"add_stock", "update_product"}
+                    and bool(raw_name)
+                    and _match_existing_product(products, raw_name) is None
+                )
+                form_action = "create_product" if is_unmatched_new else raw_action
+                eff_stock_qty = (
+                    first_mut.get("stock_qty")
+                    if first_mut.get("stock_qty") is not None
+                    else (first_mut.get("quantity_delta") if is_unmatched_new else None)
+                )
+                clarification_data = {
+                    "needs_clarification": True,
+                    "validation_errors": stock_errors,
+                    "clarification_form": {
+                        "kind": "stok",
+                        "action": form_action,
+                        "errors": stock_errors,
+                        "prefill": {
+                            "product_name": raw_name,
+                            "new_name": first_mut.get("new_name") or "",
+                            "price": first_mut.get("price"),
+                            "cost_price": first_mut.get("cost_price"),
+                            "stock_qty": eff_stock_qty,
+                            "min_stock": first_mut.get("min_stock"),
+                            "quantity_delta": first_mut.get("quantity_delta"),
+                            "unit": first_mut.get("unit") or "pcs",
+                        },
                     },
-                },
-            }
+                }
+                await asyncio.to_thread(
+                    repo.update_agent_task,
+                    task_id,
+                    "failed",
+                    warning,
+                    None,
+                    clarification_data,
+                )
+                await event_bus.emit(
+                    Event3D(
+                        run_id=run_id,
+                        business_id=business_id,
+                        type="agent.state_changed",
+                        agent_code="gudang_agent",
+                        agent_id=agent_id,
+                        room_node=room_node,
+                        state="idle",
+                        message=warning,
+                        payload={
+                            "task_id": task_id,
+                            "needs_clarification": True,
+                            "validation_errors": stock_errors,
+                        },
+                    ),
+                    repo=repo,
+                    current_task_id=task_id,
+                )
+                return {
+                    "task_id": task_id,
+                    "status": "needs_clarification",
+                    "requires_approval": False,
+                    "summary": warning,
+                    "data": clarification_data,
+                }
+
+            if autonomy_mode == "ask_first":
+                draft_desc = _format_draft_mutations_desc(gudang_out.mutations)
+                summary = (
+                    f"Saya sudah menyiapkan draf {draft_desc}, silakan konfirmasi jika ingin langsung disimpan."
+                )
+                await asyncio.to_thread(
+                    repo.update_agent_task,
+                    task_id,
+                    "awaiting_approval",
+                    summary,
+                    None,
+                    out_dict,
+                )
+                await event_bus.emit(
+                    Event3D(
+                        run_id=run_id,
+                        business_id=business_id,
+                        type="approval.required",
+                        agent_code="gudang_agent",
+                        agent_id=agent_id,
+                        room_node=room_node,
+                        state="waiting_approval",
+                        message=summary,
+                        payload={"task_id": task_id, "action": "update_stock", "draft": out_dict},
+                    ),
+                    repo=repo,
+                    current_task_id=task_id,
+                )
+                return {
+                    "task_id": task_id,
+                    "status": "awaiting_approval",
+                    "requires_approval": True,
+                    "summary": summary,
+                    "data": out_dict,
+                }
+
+            # Mode allow_all -> langsung eksekusi ke public.products di Supabase!
+            mut_res = await asyncio.to_thread(
+                repo.apply_stock_mutations, business_id, mut_list, task_id
+            )
+            summary = _format_stock_mutation_summary(mut_res, gudang_out.summary)
+            merged_data = {**out_dict, "execution_result": mut_res}
             await asyncio.to_thread(
                 repo.update_agent_task,
                 task_id,
                 "completed",
-                warning,
+                summary,
                 None,
-                clarification_data,
+                merged_data,
             )
             await event_bus.emit(
                 Event3D(
                     run_id=run_id,
                     business_id=business_id,
-                    type="agent.state_changed",
+                    type="artifact.created",
                     agent_code="gudang_agent",
                     agent_id=agent_id,
                     room_node=room_node,
-                    state="idle",
-                    message=warning,
-                    payload={"task_id": task_id, "validation_errors": stock_errors},
+                    state="done",
+                    message=summary,
+                    payload={"task_id": task_id, "stock_mutated": True, "result": mut_res},
                 ),
                 repo=repo,
-                current_task_id=task_id,
             )
             return {
                 "task_id": task_id,
-                "status": "needs_clarification",
+                "status": "completed",
                 "requires_approval": False,
-                "summary": warning,
-                "data": clarification_data,
+                "summary": summary,
+                "data": merged_data,
             }
 
-        if autonomy_mode == "ask_first":
-            draft_desc = _format_draft_mutations_desc(gudang_out.mutations)
+        # JALUR 2: Audit stok menipis & Draf PO ke supplier (selalu minta konfirmasi sebelum order)
+        if gudang_out.intent == "audit_po" and gudang_out.needs_restock and gudang_out.restock_items:
             summary = (
-                f"Saya sudah menyiapkan draf {draft_desc}, silakan konfirmasi jika ingin langsung disimpan."
+                f"Ditemukan {len(gudang_out.restock_items)} produk menipis/habis. "
+                "Draf PO ke supplier telah disiapkan dan menunggu persetujuan Anda."
             )
             await asyncio.to_thread(
                 repo.update_agent_task,
@@ -721,31 +872,18 @@ async def run_gudang_agent(
                 "data": out_dict,
             }
 
-        # Mode allow_all -> langsung eksekusi ke public.products di Supabase!
-        mut_res = await asyncio.to_thread(
-            repo.apply_stock_mutations, business_id, mut_list
-        )
-        summary = _format_stock_mutation_summary(mut_res, gudang_out.summary)
-        merged_data = {**out_dict, "execution_result": mut_res}
-        await asyncio.to_thread(
-            repo.update_agent_task,
-            task_id,
-            "completed",
-            summary,
-            None,
-            merged_data,
-        )
+        await asyncio.to_thread(repo.update_agent_task, task_id, "completed", gudang_out.summary, None, out_dict)
         await event_bus.emit(
             Event3D(
                 run_id=run_id,
                 business_id=business_id,
-                type="artifact.created",
+                type="agent.state_changed",
                 agent_code="gudang_agent",
                 agent_id=agent_id,
                 room_node=room_node,
                 state="done",
-                message=summary,
-                payload={"task_id": task_id, "stock_mutated": True, "result": mut_res},
+                message=gudang_out.summary,
+                payload={"task_id": task_id},
             ),
             repo=repo,
         )
@@ -753,69 +891,21 @@ async def run_gudang_agent(
             "task_id": task_id,
             "status": "completed",
             "requires_approval": False,
-            "summary": summary,
-            "data": merged_data,
-        }
-
-    # JALUR 2: Audit stok menipis & Draf PO ke supplier (selalu minta konfirmasi sebelum order)
-    if gudang_out.intent == "audit_po" and gudang_out.needs_restock and gudang_out.restock_items:
-        summary = (
-            f"Ditemukan {len(gudang_out.restock_items)} produk menipis/habis. "
-            "Draf PO ke supplier telah disiapkan dan menunggu persetujuan Anda."
-        )
-        await asyncio.to_thread(
-            repo.update_agent_task,
-            task_id,
-            "awaiting_approval",
-            summary,
-            None,
-            out_dict,
-        )
-        await event_bus.emit(
-            Event3D(
-                run_id=run_id,
-                business_id=business_id,
-                type="approval.required",
-                agent_code="gudang_agent",
-                agent_id=agent_id,
-                room_node=room_node,
-                state="waiting_approval",
-                message=summary,
-                payload={"task_id": task_id, "action": "update_stock", "draft": out_dict},
-            ),
-            repo=repo,
-            current_task_id=task_id,
-        )
-        return {
-            "task_id": task_id,
-            "status": "awaiting_approval",
-            "requires_approval": True,
-            "summary": summary,
+            "summary": gudang_out.summary,
             "data": out_dict,
         }
-
-    await asyncio.to_thread(repo.update_agent_task, task_id, "completed", gudang_out.summary, None, out_dict)
-    await event_bus.emit(
-        Event3D(
+    except Exception as exc:
+        await _fail_agent_task(
             run_id=run_id,
             business_id=business_id,
-            type="agent.state_changed",
             agent_code="gudang_agent",
             agent_id=agent_id,
             room_node=room_node,
-            state="done",
-            message=gudang_out.summary,
-            payload={"task_id": task_id},
-        ),
-        repo=repo,
-    )
-    return {
-        "task_id": task_id,
-        "status": "completed",
-        "requires_approval": False,
-        "summary": gudang_out.summary,
-        "data": out_dict,
-    }
+            task_id=task_id,
+            exc=exc,
+            repo=repo,
+        )
+        raise
 
 
 # ============================================================================
@@ -866,71 +956,84 @@ async def run_analis_agent(
         current_task_id=task_id,
     )
 
-    products = await asyncio.to_thread(repo.get_products, business_id)
-    txns = await asyncio.to_thread(repo.get_recent_transactions, business_id, 30)
-    stats = _format_transactions_summary(txns)
-    products_txt = _format_products_for_prompt(products)
+    try:
+        products = await asyncio.to_thread(repo.get_products, business_id)
+        txns = await asyncio.to_thread(repo.get_recent_transactions, business_id, 30)
+        stats = _format_transactions_summary(txns)
+        products_txt = _format_products_for_prompt(products)
 
-    problems_txt = format_business_problems_text(business_problems)
-    problems_block = f"\n\nPrioritas Masalah UMKM Pemilik:\n{problems_txt}" if problems_txt else ""
+        problems_txt = format_business_problems_text(business_problems)
+        problems_block = f"\n\nPrioritas Masalah UMKM Pemilik:\n{problems_txt}" if problems_txt else ""
 
-    llm = get_chat_model(temperature=0.25)
-    resp = await llm.ainvoke(
-        [
-            SystemMessage(
-                content=(
-                    f"Kamu adalah Agen Analis Bisnis UMKM '{business_name}' dengan gaya bahasa {describe_agent_tone(tone)}. "
-                    "Analisis: (1) Perbandingan omzet 7 hari terakhir vs minggu sebelumnya, "
-                    "(2) Produk bermargin tinggi atau stok berlebih yang potensial didorong promo, "
-                    "(3) Risiko kehabisan stok yang menghambat penjualan, dan (4) 3 saran taktis konkret "
-                    "yang selaras dengan prioritas masalah bisnis pemilik."
-                )
+        llm = get_chat_model(temperature=0.25)
+        resp = await llm.ainvoke(
+            [
+                SystemMessage(
+                    content=(
+                        f"Kamu adalah Agen Analis Bisnis UMKM '{business_name}' dengan gaya bahasa {describe_agent_tone(tone)}. "
+                        "Analisis: (1) Perbandingan omzet 7 hari terakhir vs minggu sebelumnya, "
+                        "(2) Produk bermargin tinggi atau stok berlebih yang potensial didorong promo, "
+                        "(3) Risiko kehabisan stok yang menghambat penjualan, dan (4) 3 saran taktis konkret "
+                        "yang selaras dengan prioritas masalah bisnis pemilik."
+                    )
+                ),
+                HumanMessage(
+                    content=(
+                        f"Instruksi: {instruction}\nPertanyaan User: {user_message}\n"
+                        f"Konteks Agent Lain: {shared_context}{problems_block}\n\n"
+                        f"Omzet 7 Hari Terakhir: {_fmt_rp(stats['income_7d'])} (Minggu sebelumnya: {_fmt_rp(stats['income_prev_7d'])})\n"
+                        f"Pengeluaran 7 Hari Terakhir: {_fmt_rp(stats['expense_7d'])}\n"
+                        f"Data Produk & Stok:\n{products_txt}\n\n"
+                        f"Transaksi Terbaru:\n{stats['recent_lines']}"
+                    )
+                ),
+            ]
+        )
+        analysis_text = extract_text_content(resp.content)
+        saved = await asyncio.to_thread(
+            repo.save_generated_content,
+            business_id,
+            agent_id,
+            task_id,
+            "report",
+            "Analisis Performa & Strategi Bisnis",
+            analysis_text,
+        )
+        summary = "Analisis tren penjualan, stok potensial, dan rekomendasi strategi selesai disusun."
+        await asyncio.to_thread(repo.update_agent_task, task_id, "completed", summary)
+        await event_bus.emit(
+            Event3D(
+                run_id=run_id,
+                business_id=business_id,
+                type="artifact.created",
+                agent_code="analis_agent",
+                agent_id=agent_id,
+                room_node=room_node,
+                state="done",
+                message=summary,
+                payload={"task_id": task_id, "content_id": saved["id"], "type": "report"},
             ),
-            HumanMessage(
-                content=(
-                    f"Instruksi: {instruction}\nPertanyaan User: {user_message}\n"
-                    f"Konteks Agent Lain: {shared_context}{problems_block}\n\n"
-                    f"Omzet 7 Hari Terakhir: {_fmt_rp(stats['income_7d'])} (Minggu sebelumnya: {_fmt_rp(stats['income_prev_7d'])})\n"
-                    f"Pengeluaran 7 Hari Terakhir: {_fmt_rp(stats['expense_7d'])}\n"
-                    f"Data Produk & Stok:\n{products_txt}\n\n"
-                    f"Transaksi Terbaru:\n{stats['recent_lines']}"
-                )
-            ),
-        ]
-    )
-    analysis_text = extract_text_content(resp.content)
-    saved = await asyncio.to_thread(
-        repo.save_generated_content,
-        business_id,
-        agent_id,
-        task_id,
-        "report",
-        "Analisis Performa & Strategi Bisnis",
-        analysis_text,
-    )
-    summary = "Analisis tren penjualan, stok potensial, dan rekomendasi strategi selesai disusun."
-    await asyncio.to_thread(repo.update_agent_task, task_id, "completed", summary)
-    await event_bus.emit(
-        Event3D(
+            repo=repo,
+        )
+        return {
+            "task_id": task_id,
+            "status": "completed",
+            "requires_approval": False,
+            "summary": summary,
+            "data": {"analysis": analysis_text, "content_id": saved["id"]},
+        }
+    except Exception as exc:
+        await _fail_agent_task(
             run_id=run_id,
             business_id=business_id,
-            type="artifact.created",
             agent_code="analis_agent",
             agent_id=agent_id,
             room_node=room_node,
-            state="done",
-            message=summary,
-            payload={"task_id": task_id, "content_id": saved["id"], "type": "report"},
-        ),
-        repo=repo,
-    )
-    return {
-        "task_id": task_id,
-        "status": "completed",
-        "requires_approval": False,
-        "summary": summary,
-        "data": {"analysis": analysis_text, "content_id": saved["id"]},
-    }
+            task_id=task_id,
+            exc=exc,
+            repo=repo,
+        )
+        raise
 
 
 # ============================================================================
@@ -979,67 +1082,80 @@ async def run_promo_agent(
         current_task_id=task_id,
     )
 
-    products = await asyncio.to_thread(repo.get_products, business_id)
-    products_txt = _format_products_for_prompt(products)
+    try:
+        products = await asyncio.to_thread(repo.get_products, business_id)
+        products_txt = _format_products_for_prompt(products)
 
-    llm = get_structured_chat_model(PromoOutput, temperature=0.2)
-    promo_out: PromoOutput = await llm.ainvoke(
-        [
-            SystemMessage(
-                content=(
-                    f"Kamu adalah Agen Promo & Pricing UMKM '{business_name}'. "
-                    "Usulkan skema diskon pada produk yang stoknya memadai (hindari produk yang stoknya 0). "
-                    "WAJIB pastikan promo_price > cost_price sehingga net_margin_per_unit selalu positif!"
-                )
-            ),
-            HumanMessage(
-                content=(
-                    f"Instruksi: {instruction}\nPesan User: {user_message}\n"
-                    f"Insight Sebelumnya: {shared_context}\n\nDaftar Produk & HPP:\n{products_txt}"
-                )
-            ),
-        ]
-    )
-    out_dict = promo_out.model_dump()
-    doc_lines = [f"# {promo_out.campaign_title}\n\n{promo_out.summary}\n"]
-    for s in promo_out.suggestions:
-        doc_lines.append(
-            f"- **{s.product_name}**: Harga Normal {_fmt_rp(s.normal_price)} → "
-            f"Promo {_fmt_rp(s.promo_price)} (Diskon {s.discount_percent:.0f}%) | "
-            f"HPP {_fmt_rp(s.cost_price)} | Margin Bersih {_fmt_rp(s.net_margin_per_unit)}/unit ({s.net_margin_percent:.1f}%) — {s.rationale}"
+        llm = get_structured_chat_model(PromoOutput, temperature=0.2)
+        promo_out: PromoOutput = await llm.ainvoke(
+            [
+                SystemMessage(
+                    content=(
+                        f"Kamu adalah Agen Promo & Pricing UMKM '{business_name}'. "
+                        "Usulkan skema diskon pada produk yang stoknya memadai (hindari produk yang stoknya 0). "
+                        "WAJIB pastikan promo_price > cost_price sehingga net_margin_per_unit selalu positif!"
+                    )
+                ),
+                HumanMessage(
+                    content=(
+                        f"Instruksi: {instruction}\nPesan User: {user_message}\n"
+                        f"Insight Sebelumnya: {shared_context}\n\nDaftar Produk & HPP:\n{products_txt}"
+                    )
+                ),
+            ]
         )
+        out_dict = promo_out.model_dump()
+        doc_lines = [f"# {promo_out.campaign_title}\n\n{promo_out.summary}\n"]
+        for s in promo_out.suggestions:
+            doc_lines.append(
+                f"- **{s.product_name}**: Harga Normal {_fmt_rp(s.normal_price)} → "
+                f"Promo {_fmt_rp(s.promo_price)} (Diskon {s.discount_percent:.0f}%) | "
+                f"HPP {_fmt_rp(s.cost_price)} | Margin Bersih {_fmt_rp(s.net_margin_per_unit)}/unit ({s.net_margin_percent:.1f}%) — {s.rationale}"
+            )
 
-    saved = await asyncio.to_thread(
-        repo.save_generated_content,
-        business_id,
-        agent_id,
-        task_id,
-        "document",
-        promo_out.campaign_title,
-        "\n".join(doc_lines),
-    )
-    await asyncio.to_thread(repo.update_agent_task, task_id, "completed", promo_out.summary, None, out_dict)
-    await event_bus.emit(
-        Event3D(
+        saved = await asyncio.to_thread(
+            repo.save_generated_content,
+            business_id,
+            agent_id,
+            task_id,
+            "document",
+            promo_out.campaign_title,
+            "\n".join(doc_lines),
+        )
+        await asyncio.to_thread(repo.update_agent_task, task_id, "completed", promo_out.summary, None, out_dict)
+        await event_bus.emit(
+            Event3D(
+                run_id=run_id,
+                business_id=business_id,
+                type="artifact.created",
+                agent_code="promo_agent",
+                agent_id=agent_id,
+                room_node=room_node,
+                state="done",
+                message=promo_out.summary,
+                payload={"task_id": task_id, "content_id": saved["id"], "promo": out_dict},
+            ),
+            repo=repo,
+        )
+        return {
+            "task_id": task_id,
+            "status": "completed",
+            "requires_approval": False,
+            "summary": promo_out.summary,
+            "data": {**out_dict, "content_id": saved["id"]},
+        }
+    except Exception as exc:
+        await _fail_agent_task(
             run_id=run_id,
             business_id=business_id,
-            type="artifact.created",
             agent_code="promo_agent",
             agent_id=agent_id,
             room_node=room_node,
-            state="done",
-            message=promo_out.summary,
-            payload={"task_id": task_id, "content_id": saved["id"], "promo": out_dict},
-        ),
-        repo=repo,
-    )
-    return {
-        "task_id": task_id,
-        "status": "completed",
-        "requires_approval": False,
-        "summary": promo_out.summary,
-        "data": {**out_dict, "content_id": saved["id"]},
-    }
+            task_id=task_id,
+            exc=exc,
+            repo=repo,
+        )
+        raise
 
 
 # ============================================================================
@@ -1089,85 +1205,98 @@ async def run_copywriter_agent(
         current_task_id=task_id,
     )
 
-    products = await asyncio.to_thread(repo.get_products, business_id)
-    products_txt = _format_products_for_prompt(products)
+    try:
+        products = await asyncio.to_thread(repo.get_products, business_id)
+        products_txt = _format_products_for_prompt(products)
 
-    llm = get_structured_chat_model(CopywriterOutput, temperature=0.6)
-    copy_out: CopywriterOutput = await llm.ainvoke(
-        [
-            SystemMessage(
-                content=(
-                    f"Kamu adalah Agen Copywriter kreatif untuk UMKM '{business_name}' dengan gaya bahasa {describe_agent_tone(tone)}. "
-                    "Buat caption Instagram menarik, pesan broadcast WhatsApp singkat, dan teks poster utama."
-                )
+        llm = get_structured_chat_model(CopywriterOutput, temperature=0.6)
+        copy_out: CopywriterOutput = await llm.ainvoke(
+            [
+                SystemMessage(
+                    content=(
+                        f"Kamu adalah Agen Copywriter kreatif untuk UMKM '{business_name}' dengan gaya bahasa {describe_agent_tone(tone)}. "
+                        "Buat caption Instagram menarik, pesan broadcast WhatsApp singkat, dan teks poster utama."
+                    )
+                ),
+                HumanMessage(
+                    content=(
+                        f"Instruksi: {instruction}\nPesan User: {user_message}\n"
+                        f"Materi dari Agent Lain (mis. Promo/Analis): {shared_context}\n\n"
+                        f"Produk Toko:\n{products_txt}"
+                    )
+                ),
+            ]
+        )
+
+        poster_asset = await asyncio.to_thread(
+            generate_poster_asset,
+            copy_out.poster_visual_prompt,
+            copy_out.poster_headline,
+            copy_out.poster_subheadline,
+            business_name,
+            ASSETS_DIR,
+        )
+
+        caption_saved = await asyncio.to_thread(
+            repo.save_generated_content,
+            business_id,
+            agent_id,
+            task_id,
+            "caption",
+            copy_out.title,
+            f"Instagram:\n{copy_out.instagram_caption}\n\nWhatsApp:\n{copy_out.whatsapp_broadcast}",
+        )
+        poster_saved = await asyncio.to_thread(
+            repo.save_generated_content,
+            business_id,
+            agent_id,
+            task_id,
+            "image",
+            f"Poster: {copy_out.poster_headline}",
+            poster_asset["url"],
+        )
+
+        out_dict = {
+            **copy_out.model_dump(),
+            "poster": poster_asset,
+            "caption_content_id": caption_saved["id"],
+            "poster_content_id": poster_saved["id"],
+        }
+        summary = f"Caption promosi '{copy_out.title}' dan desain posternya siap digunakan."
+        await asyncio.to_thread(repo.update_agent_task, task_id, "completed", summary, None, out_dict)
+        await event_bus.emit(
+            Event3D(
+                run_id=run_id,
+                business_id=business_id,
+                type="artifact.created",
+                agent_code="copywriter_agent",
+                agent_id=agent_id,
+                room_node=room_node,
+                state="done",
+                message=summary,
+                payload={"task_id": task_id, "poster_url": poster_asset["url"], "copy": out_dict},
             ),
-            HumanMessage(
-                content=(
-                    f"Instruksi: {instruction}\nPesan User: {user_message}\n"
-                    f"Materi dari Agent Lain (mis. Promo/Analis): {shared_context}\n\n"
-                    f"Produk Toko:\n{products_txt}"
-                )
-            ),
-        ]
-    )
-
-    poster_asset = await asyncio.to_thread(
-        generate_poster_asset,
-        copy_out.poster_visual_prompt,
-        copy_out.poster_headline,
-        copy_out.poster_subheadline,
-        business_name,
-        ASSETS_DIR,
-    )
-
-    caption_saved = await asyncio.to_thread(
-        repo.save_generated_content,
-        business_id,
-        agent_id,
-        task_id,
-        "caption",
-        copy_out.title,
-        f"Instagram:\n{copy_out.instagram_caption}\n\nWhatsApp:\n{copy_out.whatsapp_broadcast}",
-    )
-    poster_saved = await asyncio.to_thread(
-        repo.save_generated_content,
-        business_id,
-        agent_id,
-        task_id,
-        "image",
-        f"Poster: {copy_out.poster_headline}",
-        poster_asset["url"],
-    )
-
-    out_dict = {
-        **copy_out.model_dump(),
-        "poster": poster_asset,
-        "caption_content_id": caption_saved["id"],
-        "poster_content_id": poster_saved["id"],
-    }
-    summary = f"Caption promosi '{copy_out.title}' dan desain posternya siap digunakan."
-    await asyncio.to_thread(repo.update_agent_task, task_id, "completed", summary, None, out_dict)
-    await event_bus.emit(
-        Event3D(
+            repo=repo,
+        )
+        return {
+            "task_id": task_id,
+            "status": "completed",
+            "requires_approval": False,
+            "summary": summary,
+            "data": out_dict,
+        }
+    except Exception as exc:
+        await _fail_agent_task(
             run_id=run_id,
             business_id=business_id,
-            type="artifact.created",
             agent_code="copywriter_agent",
             agent_id=agent_id,
             room_node=room_node,
-            state="done",
-            message=summary,
-            payload={"task_id": task_id, "poster_url": poster_asset["url"], "copy": out_dict},
-        ),
-        repo=repo,
-    )
-    return {
-        "task_id": task_id,
-        "status": "completed",
-        "requires_approval": False,
-        "summary": summary,
-        "data": out_dict,
-    }
+            task_id=task_id,
+            exc=exc,
+            repo=repo,
+        )
+        raise
 
 
 # ============================================================================
@@ -1218,61 +1347,74 @@ async def run_balas_chat_agent(
         current_task_id=task_id,
     )
 
-    products = await asyncio.to_thread(repo.get_products, business_id)
-    products_txt = _format_products_for_prompt(products)
+    try:
+        products = await asyncio.to_thread(repo.get_products, business_id)
+        products_txt = _format_products_for_prompt(products)
 
-    work_note_clause = f"\nStatus Jam Operasional: {work_hours_note}" if work_hours_note else ""
-    llm = get_chat_model(temperature=0.3)
-    resp = await llm.ainvoke(
-        [
-            SystemMessage(
-                content=(
-                    f"Kamu adalah Agen Customer Service '{business_info.get('name')}' dengan gaya bahasa {describe_agent_tone(tone)}. "
-                    "Jawab pertanyaan pelanggan secara ramah, jujur berdasarkan stok nyata (jika stok 0 katakan sedang habis "
-                    "dan tawarkan alternatif yang tersedia). Jangan mengarang harga."
-                )
+        work_note_clause = f"\nStatus Jam Operasional: {work_hours_note}" if work_hours_note else ""
+        llm = get_chat_model(temperature=0.3)
+        resp = await llm.ainvoke(
+            [
+                SystemMessage(
+                    content=(
+                        f"Kamu adalah Agen Customer Service '{business_info.get('name')}' dengan gaya bahasa {describe_agent_tone(tone)}. "
+                        "Jawab pertanyaan pelanggan secara ramah, jujur berdasarkan stok nyata (jika stok 0 katakan sedang habis "
+                        "dan tawarkan alternatif yang tersedia). Jangan mengarang harga."
+                    )
+                ),
+                HumanMessage(
+                    content=(
+                        f"Profil Toko: Alamat={business_info.get('address') or '-'}, Kota={business_info.get('city') or '-'}, "
+                        f"Telp={business_info.get('phone') or '-'}{work_note_clause}\n"
+                        f"Instruksi: {instruction}\nChat Masuk: {user_message}\n"
+                        f"Konteks Tambahan: {shared_context}\n\nDaftar Produk & Ketersediaan:\n{products_txt}"
+                    )
+                ),
+            ]
+        )
+        reply_draft = extract_text_content(resp.content)
+        summary = "Balasan chat pelanggan selesai disiapkan berdasarkan stok & harga terkini."
+        await asyncio.to_thread(
+            repo.update_agent_task,
+            task_id,
+            "completed",
+            summary,
+            None,
+            {"customer_reply": reply_draft},
+        )
+        await event_bus.emit(
+            Event3D(
+                run_id=run_id,
+                business_id=business_id,
+                type="agent.state_changed",
+                agent_code="balas_chat_agent",
+                agent_id=agent_id,
+                room_node=room_node,
+                state="done",
+                message=summary,
+                payload={"task_id": task_id, "customer_reply": reply_draft},
             ),
-            HumanMessage(
-                content=(
-                    f"Profil Toko: Alamat={business_info.get('address') or '-'}, Kota={business_info.get('city') or '-'}, "
-                    f"Telp={business_info.get('phone') or '-'}{work_note_clause}\n"
-                    f"Instruksi: {instruction}\nChat Masuk: {user_message}\n"
-                    f"Konteks Tambahan: {shared_context}\n\nDaftar Produk & Ketersediaan:\n{products_txt}"
-                )
-            ),
-        ]
-    )
-    reply_draft = extract_text_content(resp.content)
-    summary = "Balasan chat pelanggan selesai disiapkan berdasarkan stok & harga terkini."
-    await asyncio.to_thread(
-        repo.update_agent_task,
-        task_id,
-        "completed",
-        summary,
-        None,
-        {"customer_reply": reply_draft},
-    )
-    await event_bus.emit(
-        Event3D(
+            repo=repo,
+        )
+        return {
+            "task_id": task_id,
+            "status": "completed",
+            "requires_approval": False,
+            "summary": summary,
+            "data": {"customer_reply": reply_draft},
+        }
+    except Exception as exc:
+        await _fail_agent_task(
             run_id=run_id,
             business_id=business_id,
-            type="agent.state_changed",
             agent_code="balas_chat_agent",
             agent_id=agent_id,
             room_node=room_node,
-            state="done",
-            message=summary,
-            payload={"task_id": task_id, "customer_reply": reply_draft},
-        ),
-        repo=repo,
-    )
-    return {
-        "task_id": task_id,
-        "status": "completed",
-        "requires_approval": False,
-        "summary": summary,
-        "data": {"customer_reply": reply_draft},
-    }
+            task_id=task_id,
+            exc=exc,
+            repo=repo,
+        )
+        raise
 
 
 def _format_penjadwal_markdown(out: PenjadwalOutput, business_name: str) -> str:
@@ -1325,181 +1467,193 @@ async def run_penjadwal_agent(
         origin_message_id,
     )
     task_id = task["id"]
-
-    await event_bus.emit(
-        Event3D(
-            run_id=run_id,
-            business_id=business_id,
-            type="agent.state_changed",
-            agent_code="penjadwal_agent",
-            agent_id=agent_id,
-            room_node=room_node,
-            state="working",
-            message="Menyusun jadwal booking, antrean pesanan & pengingat rutin...",
-            payload={"task_id": task_id},
-        ),
-        repo=repo,
-        current_task_id=task_id,
-    )
-
-    current_report_sched = await asyncio.to_thread(repo.get_report_schedule, business_id)
-    recent_tasks = await asyncio.to_thread(repo.list_business_tasks, business_id, None, 15)
-    schedule_history_lines: list[str] = []
-    for t in recent_tasks:
-        ag_code = (t.get("agents") or {}).get("code")
-        if ag_code == "penjadwal_agent" and t.get("id") != task_id:
-            schedule_history_lines.append(
-                f"- [{t.get('status')}] {t.get('title')}: {t.get('result_summary') or '-'}"
-            )
-    schedule_history_txt = (
-        "\n".join(schedule_history_lines[:8])
-        if schedule_history_lines
-        else "(Belum ada riwayat jadwal tersimpan)"
-    )
-
-    work_start_cur = str(preferences.get("work_start") or "08:00")[:5]
-    work_end_cur = str(preferences.get("work_end") or "17:00")[:5]
-    rep_status_txt = (
-        f"Aktif pukul {str(current_report_sched.get('send_time') or '20:00')[:5]}"
-        if current_report_sched and current_report_sched.get("is_active")
-        else "Nonaktif"
-    )
-
-    llm = get_structured_chat_model(PenjadwalOutput, temperature=0.2)
-    sched_out: PenjadwalOutput = await llm.ainvoke(
-        [
-            SystemMessage(
-                content=(
-                    f"Kamu adalah Agen Penjadwal Operasional untuk usaha '{business_name}' "
-                    f"dengan gaya bahasa {describe_agent_tone(tone)}.\n"
-                    "Tugasmu mengatur jadwal booking pelanggan, antrean pesanan, pengingat tugas rutin, "
-                    "jam kerja operasional, serta jadwal pengiriman laporan harian.\n"
-                    "Pilih `intent` yang paling tepat:\n"
-                    "1. `create_booking_or_schedule`: Jika user meminta mencatat/membuat jadwal booking pelanggan, "
-                    "antrean pesanan, jadwal produksi/pengiriman, shift, atau pengingat tugas rutin. "
-                    "Lengkapi `schedule_entries` dengan tanggal YYYY-MM-DD (hitung relatif dari waktu lokal saat ini bila user menyebut 'besok'/'lusa') dan jam HH:MM.\n"
-                    "2. `update_report_schedule`: Jika user meminta mengaktifkan, menonaktifkan, atau mengubah jam pengiriman laporan harian otomatis "
-                    "(isi `report_is_active` dan `report_send_time` format HH:MM).\n"
-                    "3. `update_work_hours`: Jika user meminta mengubah jam kerja/operasional kantor atau toko "
-                    "(isi `work_start` dan `work_end` format HH:MM).\n"
-                    "4. `info_only`: Jika user hanya bertanya jadwal yang ada, jam kerja saat ini, atau jadwal laporan harian tanpa mengubah data."
-                )
-            ),
-            HumanMessage(
-                content=(
-                    f"Waktu Lokal Saat Ini: {today_str} ({tz_name})\n"
-                    f"Jam Operasional Saat Ini: {work_start_cur} – {work_end_cur}\n"
-                    f"Jadwal Laporan Harian Saat Ini: {rep_status_txt}\n"
-                    f"Riwayat Jadwal/Booking Terakhir:\n{schedule_history_txt}\n\n"
-                    f"Instruksi Manager: {instruction}\n"
-                    f"Pesan User: {user_message}\n"
-                    f"Konteks Agent Lain: {shared_context}"
-                )
-            ),
-        ]
-    )
-
-    out_dict = sched_out.model_dump()
-    out_dict["penjadwal_operation"] = sched_out.intent
-
-    if sched_out.intent != "info_only" and autonomy_mode == "ask_first":
-        draft_summary = (
-            f"Draf penjadwalan '{sched_out.title}' sudah disiapkan ({sched_out.summary}). "
-            "Menunggu persetujuan Anda untuk diterapkan."
-        )
-        await asyncio.to_thread(
-            repo.update_agent_task,
-            task_id,
-            "awaiting_approval",
-            draft_summary,
-            None,
-            out_dict,
-        )
+    try:
         await event_bus.emit(
             Event3D(
                 run_id=run_id,
                 business_id=business_id,
-                type="approval.required",
+                type="agent.state_changed",
                 agent_code="penjadwal_agent",
                 agent_id=agent_id,
                 room_node=room_node,
-                state="waiting_approval",
-                message=draft_summary,
-                payload={"task_id": task_id, "action": "other", "draft": out_dict},
+                state="working",
+                message="Menyusun jadwal booking, antrean pesanan & pengingat rutin...",
+                payload={"task_id": task_id},
             ),
             repo=repo,
             current_task_id=task_id,
         )
+
+        current_report_sched = await asyncio.to_thread(repo.get_report_schedule, business_id)
+        recent_tasks = await asyncio.to_thread(repo.list_business_tasks, business_id, None, 15)
+        schedule_history_lines: list[str] = []
+        for t in recent_tasks:
+            ag_code = (t.get("agents") or {}).get("code")
+            if ag_code == "penjadwal_agent" and t.get("id") != task_id:
+                schedule_history_lines.append(
+                    f"- [{t.get('status')}] {t.get('title')}: {t.get('result_summary') or '-'}"
+                )
+        schedule_history_txt = (
+            "\n".join(schedule_history_lines[:8])
+            if schedule_history_lines
+            else "(Belum ada riwayat jadwal tersimpan)"
+        )
+
+        work_start_cur = str(preferences.get("work_start") or "08:00")[:5]
+        work_end_cur = str(preferences.get("work_end") or "17:00")[:5]
+        rep_status_txt = (
+            f"Aktif pukul {str(current_report_sched.get('send_time') or '20:00')[:5]}"
+            if current_report_sched and current_report_sched.get("is_active")
+            else "Nonaktif"
+        )
+
+        llm = get_structured_chat_model(PenjadwalOutput, temperature=0.2)
+        sched_out: PenjadwalOutput = await llm.ainvoke(
+            [
+                SystemMessage(
+                    content=(
+                        f"Kamu adalah Agen Penjadwal Operasional untuk usaha '{business_name}' "
+                        f"dengan gaya bahasa {describe_agent_tone(tone)}.\n"
+                        "Tugasmu mengatur jadwal booking pelanggan, antrean pesanan, pengingat tugas rutin, "
+                        "jam kerja operasional, serta jadwal pengiriman laporan harian.\n"
+                        "Pilih `intent` yang paling tepat:\n"
+                        "1. `create_booking_or_schedule`: Jika user meminta mencatat/membuat jadwal booking pelanggan, "
+                        "antrean pesanan, jadwal produksi/pengiriman, shift, atau pengingat tugas rutin. "
+                        "Lengkapi `schedule_entries` dengan tanggal YYYY-MM-DD (hitung relatif dari waktu lokal saat ini bila user menyebut 'besok'/'lusa') dan jam HH:MM.\n"
+                        "2. `update_report_schedule`: Jika user meminta mengaktifkan, menonaktifkan, atau mengubah jam pengiriman laporan harian otomatis "
+                        "(isi `report_is_active` dan `report_send_time` format HH:MM).\n"
+                        "3. `update_work_hours`: Jika user meminta mengubah jam kerja/operasional kantor atau toko "
+                        "(isi `work_start` dan `work_end` format HH:MM).\n"
+                        "4. `info_only`: Jika user hanya bertanya jadwal yang ada, jam kerja saat ini, atau jadwal laporan harian tanpa mengubah data."
+                    )
+                ),
+                HumanMessage(
+                    content=(
+                        f"Waktu Lokal Saat Ini: {today_str} ({tz_name})\n"
+                        f"Jam Operasional Saat Ini: {work_start_cur} – {work_end_cur}\n"
+                        f"Jadwal Laporan Harian Saat Ini: {rep_status_txt}\n"
+                        f"Riwayat Jadwal/Booking Terakhir:\n{schedule_history_txt}\n\n"
+                        f"Instruksi Manager: {instruction}\n"
+                        f"Pesan User: {user_message}\n"
+                        f"Konteks Agent Lain: {shared_context}"
+                    )
+                ),
+            ]
+        )
+
+        out_dict = sched_out.model_dump()
+        out_dict["penjadwal_operation"] = sched_out.intent
+
+        if sched_out.intent != "info_only" and autonomy_mode == "ask_first":
+            draft_summary = (
+                f"Draf penjadwalan '{sched_out.title}' sudah disiapkan ({sched_out.summary}). "
+                "Menunggu persetujuan Anda untuk diterapkan."
+            )
+            await asyncio.to_thread(
+                repo.update_agent_task,
+                task_id,
+                "awaiting_approval",
+                draft_summary,
+                None,
+                out_dict,
+            )
+            await event_bus.emit(
+                Event3D(
+                    run_id=run_id,
+                    business_id=business_id,
+                    type="approval.required",
+                    agent_code="penjadwal_agent",
+                    agent_id=agent_id,
+                    room_node=room_node,
+                    state="waiting_approval",
+                    message=draft_summary,
+                    payload={"task_id": task_id, "action": "other", "draft": out_dict},
+                ),
+                repo=repo,
+                current_task_id=task_id,
+            )
+            return {
+                "task_id": task_id,
+                "status": "awaiting_approval",
+                "requires_approval": True,
+                "summary": draft_summary,
+                "data": out_dict,
+            }
+
+        exec_extra: dict[str, Any] = {}
+        summary = sched_out.summary
+
+        if sched_out.intent == "update_report_schedule":
+            next_active = True if sched_out.report_is_active is None else bool(sched_out.report_is_active)
+            next_time = (sched_out.report_send_time or "20:00").strip()[:5]
+            saved_sched = await asyncio.to_thread(
+                repo.upsert_report_schedule, business_id, next_active, next_time
+            )
+            exec_extra["report_schedule"] = saved_sched
+            summary = (
+                f"Jadwal laporan harian otomatis diatur menjadi aktif pukul {next_time}."
+                if next_active
+                else "Jadwal pengiriman laporan harian otomatis telah dinonaktifkan."
+            )
+        elif sched_out.intent == "update_work_hours" and sched_out.work_start and sched_out.work_end:
+            ws = sched_out.work_start.strip()[:5]
+            we = sched_out.work_end.strip()[:5]
+            saved_prefs = await asyncio.to_thread(
+                repo.update_preferences, business_id, None, None, ws, we
+            )
+            exec_extra["preferences"] = saved_prefs
+            summary = f"Jam kerja operasional berhasil diperbarui menjadi {ws}–{we}."
+        elif sched_out.intent == "create_booking_or_schedule":
+            doc_body = _format_penjadwal_markdown(sched_out, business_name)
+            saved_doc = await asyncio.to_thread(
+                repo.save_generated_content,
+                business_id,
+                agent_id,
+                task_id,
+                "document",
+                sched_out.title,
+                doc_body,
+            )
+            exec_extra["content_id"] = saved_doc["id"]
+
+        merged_out = {**out_dict, **exec_extra}
+        await asyncio.to_thread(
+            repo.update_agent_task, task_id, "completed", summary, None, merged_out
+        )
+        evt_type = "artifact.created" if "content_id" in exec_extra else "agent.state_changed"
+        await event_bus.emit(
+            Event3D(
+                run_id=run_id,
+                business_id=business_id,
+                type=evt_type,  # type: ignore[arg-type]
+                agent_code="penjadwal_agent",
+                agent_id=agent_id,
+                room_node=room_node,
+                state="done",
+                message=summary,
+                payload={"task_id": task_id, **exec_extra},
+            ),
+            repo=repo,
+        )
         return {
             "task_id": task_id,
-            "status": "awaiting_approval",
-            "requires_approval": True,
-            "summary": draft_summary,
-            "data": out_dict,
+            "status": "completed",
+            "requires_approval": False,
+            "summary": summary,
+            "data": merged_out,
         }
-
-    exec_extra: dict[str, Any] = {}
-    summary = sched_out.summary
-
-    if sched_out.intent == "update_report_schedule":
-        next_active = True if sched_out.report_is_active is None else bool(sched_out.report_is_active)
-        next_time = (sched_out.report_send_time or "20:00").strip()[:5]
-        saved_sched = await asyncio.to_thread(
-            repo.upsert_report_schedule, business_id, next_active, next_time
-        )
-        exec_extra["report_schedule"] = saved_sched
-        summary = (
-            f"Jadwal laporan harian otomatis diatur menjadi aktif pukul {next_time}."
-            if next_active
-            else "Jadwal pengiriman laporan harian otomatis telah dinonaktifkan."
-        )
-    elif sched_out.intent == "update_work_hours" and sched_out.work_start and sched_out.work_end:
-        ws = sched_out.work_start.strip()[:5]
-        we = sched_out.work_end.strip()[:5]
-        saved_prefs = await asyncio.to_thread(
-            repo.update_preferences, business_id, None, None, ws, we
-        )
-        exec_extra["preferences"] = saved_prefs
-        summary = f"Jam kerja operasional berhasil diperbarui menjadi {ws}–{we}."
-    elif sched_out.intent == "create_booking_or_schedule":
-        doc_body = _format_penjadwal_markdown(sched_out, business_name)
-        saved_doc = await asyncio.to_thread(
-            repo.save_generated_content,
-            business_id,
-            agent_id,
-            task_id,
-            "document",
-            sched_out.title,
-            doc_body,
-        )
-        exec_extra["content_id"] = saved_doc["id"]
-
-    merged_out = {**out_dict, **exec_extra}
-    await asyncio.to_thread(
-        repo.update_agent_task, task_id, "completed", summary, None, merged_out
-    )
-    evt_type = "artifact.created" if "content_id" in exec_extra else "agent.state_changed"
-    await event_bus.emit(
-        Event3D(
+    except Exception as exc:
+        await _fail_agent_task(
             run_id=run_id,
             business_id=business_id,
-            type=evt_type,  # type: ignore[arg-type]
             agent_code="penjadwal_agent",
             agent_id=agent_id,
             room_node=room_node,
-            state="done",
-            message=summary,
-            payload={"task_id": task_id, **exec_extra},
-        ),
-        repo=repo,
-    )
-    return {
-        "task_id": task_id,
-        "status": "completed",
-        "requires_approval": False,
-        "summary": summary,
-        "data": merged_out,
-    }
+            task_id=task_id,
+            exc=exc,
+            repo=repo,
+        )
+        raise
 
 
 # ============================================================================
@@ -1536,8 +1690,9 @@ async def resolve_task_approval(
 
     if decision == "reject":
         summary = f"Ditolak oleh pemilik bisnis{f': {note}' if note else '.'}"
+        rejected_payload = {**payload, "approval_note": note} if note else None
         updated = await asyncio.to_thread(
-            repo.update_agent_task, task_id, "rejected", summary, None, None, True
+            repo.update_agent_task, task_id, "rejected", summary, None, rejected_payload, True
         )
         await event_bus.emit(
             Event3D(
@@ -1580,13 +1735,13 @@ async def resolve_task_approval(
         restock_items = payload.get("restock_items") or []
         if mutations:
             mut_res = await asyncio.to_thread(
-                repo.apply_stock_mutations, business_id, mutations
+                repo.apply_stock_mutations, business_id, mutations, task_id
             )
             exec_result = {"stock_mutations": mut_res}
             summary = f"Disetujui: {_format_stock_mutation_summary(mut_res)}"
         else:
             updated_stocks = await asyncio.to_thread(
-                repo.apply_restock, business_id, restock_items
+                repo.apply_restock, business_id, restock_items, task_id
             )
             exec_result = {"updated_stocks": updated_stocks}
             summary = (

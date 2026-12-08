@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta, timezone
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,8 @@ from supabase import Client, create_client
 
 from be_orchestrator.config import get_settings
 from be_orchestrator.schemas import DbAgentState
+
+logger = logging.getLogger(__name__)
 
 
 class SupabaseConfigError(RuntimeError):
@@ -998,8 +1001,100 @@ class BusinessRepository:
                 return p
         return None
 
+    def _record_stock_movement(
+        self,
+        business_id: str,
+        product_id: str | None,
+        qty_before: float,
+        qty_after: float,
+        *,
+        unit: str | None = None,
+        task_id: str | None = None,
+        note: str | None = None,
+        is_initial: bool = False,
+    ) -> None:
+        if not product_id:
+            return
+        qty_change = round(float(qty_after) - float(qty_before), 4)
+        if not is_initial and abs(qty_change) < 1e-6:
+            return
+
+        # Jika DB memiliki trigger products -> stock_movements (membuat baris source='manual', task_id=NULL),
+        # perbarui baris trigger tersebut agar tidak duplikat sekaligus membawa source='ai_agent' & task_id.
+        try:
+            recent = (
+                self.db.table("stock_movements")
+                .select("id, source, task_id, qty_after, qty_change, created_at")
+                .eq("business_id", business_id)
+                .eq("product_id", product_id)
+                .order("created_at", desc=True)
+                .limit(1)
+                .execute()
+            )
+            latest = recent.data[0] if recent.data else None
+            if (
+                latest
+                and latest.get("task_id") is None
+                and latest.get("source") in ("manual", "initial", None)
+                and abs(float(latest.get("qty_after") or 0.0) - float(qty_after)) < 1e-4
+                and abs(float(latest.get("qty_change") or 0.0) - qty_change) < 1e-4
+            ):
+                created_raw = latest.get("created_at")
+                is_recent = True
+                if isinstance(created_raw, str):
+                    try:
+                        created_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                        is_recent = (datetime.now(timezone.utc) - created_dt).total_seconds() <= 15
+                    except ValueError:
+                        is_recent = True
+                if is_recent:
+                    upd_payload: dict[str, Any] = {"source": "ai_agent"}
+                    if task_id:
+                        upd_payload["task_id"] = task_id
+                    if note:
+                        upd_payload["note"] = note
+                    (
+                        self.db.table("stock_movements")
+                        .update(upd_payload)
+                        .eq("id", latest["id"])
+                        .execute()
+                    )
+                    return
+        except Exception as exc:
+            logger.debug("Lewati pengecekan trigger stock_movements terbaru: %s", exc)
+
+        movement_type = "initial" if is_initial else ("in" if qty_change >= 0 else "out")
+        row: dict[str, Any] = {
+            "business_id": business_id,
+            "product_id": product_id,
+            "movement_type": movement_type,
+            "qty_before": round(float(qty_before), 4),
+            "qty_change": qty_change,
+            "qty_after": round(float(qty_after), 4),
+            "source": "ai_agent",
+            "task_id": task_id,
+            "unit": unit,
+            "note": note,
+        }
+        try:
+            self.db.table("stock_movements").insert(row).execute()
+        except Exception as exc:
+            # Fallback jika CHECK constraint movement_type memakai 'adjustment'
+            if movement_type != "adjustment":
+                try:
+                    self.db.table("stock_movements").insert(
+                        {**row, "movement_type": "adjustment"}
+                    ).execute()
+                    return
+                except Exception:
+                    pass
+            logger.warning("Gagal mencatat stock_movements untuk produk %s: %s", product_id, exc)
+
     def apply_stock_mutations(
-        self, business_id: str, mutations: list[dict[str, Any]]
+        self,
+        business_id: str,
+        mutations: list[dict[str, Any]],
+        task_id: str | None = None,
     ) -> dict[str, Any]:
         """
         Mengeksekusi perubahan langsung pada public.products (selaras dengan halaman Stok FE:
@@ -1109,6 +1204,15 @@ class BusinessRepository:
                             "unit": row.get("unit") or unit_val,
                         }
                     )
+                    self._record_stock_movement(
+                        business_id,
+                        exact_existing["id"],
+                        old_stock,
+                        new_stock,
+                        unit=row.get("unit") or unit_val,
+                        task_id=task_id,
+                        note=mut.get("note") or f"Mutasi stok AI ({exact_existing['name']})",
+                    )
                 else:
                     clean_title = raw_name or "Produk Baru"
                     sku_val = explicit_sku or generate_auto_sku(clean_title, existing_skus)
@@ -1137,6 +1241,16 @@ class BusinessRepository:
                             "cost_price": cost_p,
                             "unit": unit_val,
                         }
+                    )
+                    self._record_stock_movement(
+                        business_id,
+                        new_row.get("id"),
+                        0.0,
+                        init_stock,
+                        unit=unit_val,
+                        task_id=task_id,
+                        note=mut.get("note") or f"Produk baru via AI ({clean_title})",
+                        is_initial=True,
                     )
                 continue
 
@@ -1195,6 +1309,16 @@ class BusinessRepository:
                             "cost_price": cost_p,
                             "unit": unit_val,
                         }
+                    )
+                    self._record_stock_movement(
+                        business_id,
+                        new_row.get("id"),
+                        0.0,
+                        init_qty,
+                        unit=unit_val,
+                        task_id=task_id,
+                        note=mut.get("note") or f"Produk baru via AI ({raw_name})",
+                        is_initial=True,
                     )
                 else:
                     skipped.append(f"Produk '{raw_name or '(tanpa nama)'}' tidak ditemukan di daftar stok.")
@@ -1265,6 +1389,15 @@ class BusinessRepository:
                     "unit": matched.get("unit") or "pcs",
                 }
             )
+            self._record_stock_movement(
+                business_id,
+                matched["id"],
+                old_stock,
+                new_stock,
+                unit=matched.get("unit") or "pcs",
+                task_id=task_id,
+                note=mut.get("note") or f"Mutasi stok AI ({action})",
+            )
 
         return {
             "created": created,
@@ -1274,7 +1407,10 @@ class BusinessRepository:
         }
 
     def apply_restock(
-        self, business_id: str, restock_items: list[dict[str, Any]]
+        self,
+        business_id: str,
+        restock_items: list[dict[str, Any]],
+        task_id: str | None = None,
     ) -> list[dict[str, Any]]:
         products = self.get_products(business_id)
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -1304,6 +1440,15 @@ class BusinessRepository:
                         "new_stock": new_qty,
                     }
                 )
+                self._record_stock_movement(
+                    business_id,
+                    matched["id"],
+                    old_qty,
+                    new_qty,
+                    unit=matched.get("unit") or "pcs",
+                    task_id=task_id,
+                    note=f"Restock PO AI ({matched['name']})",
+                )
             else:
                 min_s = max(0.0, float(item.get("min_stock") or 5.0))
                 unit_cost = float(item.get("estimated_unit_cost") or 0.0)
@@ -1329,6 +1474,16 @@ class BusinessRepository:
                         "old_stock": 0.0,
                         "new_stock": add_qty,
                     }
+                )
+                self._record_stock_movement(
+                    business_id,
+                    new_row.get("id"),
+                    0.0,
+                    add_qty,
+                    unit="pcs",
+                    task_id=task_id,
+                    note=f"Restock produk baru via AI ({raw_name})",
+                    is_initial=True,
                 )
         return updated
 

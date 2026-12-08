@@ -30,6 +30,7 @@ class FakeBusinessRepo:
         self.tasks: dict[str, dict[str, Any]] = {}
         self.live_statuses: dict[int, dict[str, Any]] = {}
         self.transactions: list[dict[str, Any]] = []
+        self.stock_movements: list[dict[str, Any]] = []
         self.messages: list[dict[str, Any]] = []
         self.products: list[dict[str, Any]] = [
             {
@@ -160,7 +161,10 @@ class FakeBusinessRepo:
         return list(self.products)
 
     def apply_stock_mutations(
-        self, business_id: str, mutations: list[dict[str, Any]]
+        self,
+        business_id: str,
+        mutations: list[dict[str, Any]],
+        task_id: str | None = None,
     ) -> dict[str, Any]:
         created: list[dict[str, Any]] = []
         updated: list[dict[str, Any]] = []
@@ -188,6 +192,18 @@ class FakeBusinessRepo:
                         "unit": new_p["unit"],
                     }
                 )
+                self.stock_movements.append(
+                    {
+                        "business_id": business_id,
+                        "product_id": new_p["id"],
+                        "movement_type": "initial",
+                        "qty_before": 0.0,
+                        "qty_change": new_p["stock_qty"],
+                        "qty_after": new_p["stock_qty"],
+                        "source": "ai_agent",
+                        "task_id": task_id,
+                    }
+                )
             elif m["action"] == "add_stock":
                 for p in self.products:
                     if m["product_name"].lower() in p["name"].lower():
@@ -205,8 +221,58 @@ class FakeBusinessRepo:
                                 "unit": p["unit"],
                             }
                         )
+                        self.stock_movements.append(
+                            {
+                                "business_id": business_id,
+                                "product_id": p["id"],
+                                "movement_type": "in",
+                                "qty_before": old_s,
+                                "qty_change": new_s - old_s,
+                                "qty_after": new_s,
+                                "source": "ai_agent",
+                                "task_id": task_id,
+                            }
+                        )
                         break
         return {"created": created, "updated": updated, "deleted": [], "skipped": []}
+
+    def apply_restock(
+        self,
+        business_id: str,
+        restock_items: list[dict[str, Any]],
+        task_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        updated: list[dict[str, Any]] = []
+        for item in restock_items:
+            raw_name = str(item.get("product_name", "")).strip()
+            add_qty = float(item.get("suggested_order_qty", 0))
+            for p in self.products:
+                if raw_name.lower() in p["name"].lower():
+                    old_s = float(p["stock_qty"])
+                    new_s = old_s + add_qty
+                    p["stock_qty"] = new_s
+                    updated.append(
+                        {
+                            "product_id": p["id"],
+                            "product_name": p["name"],
+                            "old_stock": old_s,
+                            "new_stock": new_s,
+                        }
+                    )
+                    self.stock_movements.append(
+                        {
+                            "business_id": business_id,
+                            "product_id": p["id"],
+                            "movement_type": "in",
+                            "qty_before": old_s,
+                            "qty_change": add_qty,
+                            "qty_after": new_s,
+                            "source": "ai_agent",
+                            "task_id": task_id,
+                        }
+                    )
+                    break
+        return updated
 
     def create_agent_task(
         self,
@@ -253,6 +319,8 @@ class FakeBusinessRepo:
         row["status"] = status
         if result_summary is not None:
             row["result_summary"] = result_summary
+        if error_message is not None:
+            row["error_message"] = error_message
         if payload is not None:
             row["payload"] = payload
         return row
@@ -596,6 +664,9 @@ def test_incomplete_stock_and_unmatched_add_stock_return_needs_clarification() -
         assert form["action"] == "create_product"
         assert form["prefill"]["product_name"] == "Kue Pangsit"
         assert form["prefill"]["stock_qty"] == 10
+        saved_task = fake_repo.tasks[step["task_id"]]
+        assert saved_task["status"] == "failed"
+        assert saved_task["payload"]["needs_clarification"] is True
 
     app.dependency_overrides.clear()
 
@@ -658,6 +729,9 @@ def test_invalid_transaction_blocks_approval_and_returns_clarification_form() ->
         assert body["pending_approvals"] == []
         assert step["data"]["clarification_form"]["kind"] == "keuangan"
         assert len(step["data"]["clarification_form"]["errors"]) == 2
+        saved_task = fake_repo.tasks[step["task_id"]]
+        assert saved_task["status"] == "failed"
+        assert saved_task["payload"]["needs_clarification"] is True
 
     app.dependency_overrides.clear()
 
@@ -840,3 +914,190 @@ def test_penjadwal_agent_booking_and_hitl_approval() -> None:
 
     app.dependency_overrides.clear()
 
+
+def test_ai_timeout_marks_task_failed_instead_of_in_progress() -> None:
+    fake_repo = FakeBusinessRepo()
+    app.dependency_overrides[get_repo] = lambda: fake_repo
+
+    fake_plan = ExecutionPlan(
+        goal_summary="Catat transaksi kasir",
+        steps=[
+            PlannedStep(
+                step_number=1,
+                agent_code="kasir_agent",
+                task_title="Catat transaksi",
+                instruction="Catat penjualan kopi",
+                reason="Permintaan kasir",
+            )
+        ],
+    )
+
+    def fake_structured_factory(schema_cls: Any, temperature: float = 0.1) -> Any:
+        mock_runner = MagicMock()
+        if schema_cls is ExecutionPlan:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_plan)
+        return mock_runner
+
+    client = TestClient(app, raise_server_exceptions=False)
+    with (
+        patch("be_orchestrator.orchestrator.graph.get_structured_chat_model", side_effect=fake_structured_factory),
+        patch(
+            "be_orchestrator.agents.specialists.extract_receipt_multimodal",
+            side_effect=TimeoutError("Gemini API timeout after 30s"),
+        ),
+    ):
+        res = client.post(
+            "/api/v1/orchestrate",
+            json={
+                "business_id": fake_repo.business_id,
+                "message": "catat penjualan kopi 5 botol",
+            },
+        )
+        assert res.status_code >= 500
+        assert "task_1" in fake_repo.tasks
+        assert fake_repo.tasks["task_1"]["status"] == "failed"
+        assert "Gemini API timeout" in (fake_repo.tasks["task_1"].get("error_message") or "")
+
+    app.dependency_overrides.clear()
+
+
+def test_gudang_hitl_approval_records_stock_movement_and_reject_note() -> None:
+    from be_orchestrator.db.supabase_client import BusinessRepository
+
+    fake_repo = FakeBusinessRepo(autonomy_mode="ask_first")
+    app.dependency_overrides[get_repo] = lambda: fake_repo
+
+    fake_plan = ExecutionPlan(
+        goal_summary="Tambah stok kopi",
+        steps=[
+            PlannedStep(
+                step_number=1,
+                agent_code="gudang_agent",
+                task_title="Tambah stok Kopi Susu",
+                instruction="Tambah stok Kopi Susu Gula Aren 10 botol",
+                reason="Barang baru masuk",
+            )
+        ],
+    )
+    fake_gudang = GudangOutput(
+        intent="direct_mutation",
+        summary="Draf tambah stok 10 botol Kopi Susu Gula Aren.",
+        mutations=[
+            StockMutationItem(
+                action="add_stock",
+                product_name="Kopi Susu Gula Aren 250ml",
+                quantity_delta=10,
+                unit="botol",
+            )
+        ],
+    )
+
+    def fake_structured_factory(schema_cls: Any, temperature: float = 0.1) -> Any:
+        mock_runner = MagicMock()
+        if schema_cls is ExecutionPlan:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_plan)
+        elif schema_cls is GudangOutput:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_gudang)
+        return mock_runner
+
+    class FakeChatLLM:
+        async def ainvoke(self, messages: Any) -> Any:
+            resp = MagicMock()
+            resp.content = "Siap menunggu persetujuan."
+            return resp
+
+    client = TestClient(app)
+    with (
+        patch("be_orchestrator.orchestrator.graph.get_chat_model", return_value=FakeChatLLM()),
+        patch("be_orchestrator.orchestrator.graph.get_structured_chat_model", side_effect=fake_structured_factory),
+        patch("be_orchestrator.agents.specialists.get_structured_chat_model", side_effect=fake_structured_factory),
+    ):
+        res = client.post(
+            "/api/v1/orchestrate",
+            json={
+                "business_id": fake_repo.business_id,
+                "message": "tambah stok kopi susu 10 botol",
+            },
+        )
+        assert res.status_code == 200
+        task_id = res.json()["pending_approvals"][0]["task_id"]
+
+        res_approve = client.post(
+            f"/api/v1/tasks/{task_id}/decide",
+            json={"decision": "approve"},
+        )
+        assert res_approve.status_code == 200
+        assert len(fake_repo.stock_movements) == 1
+        mv = fake_repo.stock_movements[0]
+        assert mv["source"] == "ai_agent"
+        assert mv["task_id"] == task_id
+        assert mv["qty_change"] == 10
+
+        # Buat satu tugas menunggu persetujuan lagi untuk uji penolakan dengan catatan
+        task_reject = fake_repo.create_agent_task(
+            fake_repo.business_id,
+            3,
+            "update_stock",
+            "Kurangi stok",
+            {"mutations": []},
+            "awaiting_approval",
+            True,
+        )
+        res_reject = client.post(
+            f"/api/v1/tasks/{task_reject['id']}/decide",
+            json={"decision": "reject", "note": "Salah input jumlah barang"},
+        )
+        assert res_reject.status_code == 200
+        rejected_row = res_reject.json()["task"]
+        assert rejected_row["status"] == "rejected"
+        assert rejected_row["payload"]["approval_note"] == "Salah input jumlah barang"
+        assert "Salah input jumlah barang" in rejected_row["result_summary"]
+
+    # Verifikasi langsung method _record_stock_movement pada BusinessRepository nyata (dengan mock client)
+    inserted_rows: list[dict[str, Any]] = []
+
+    class _QueryStub:
+        def __init__(self, table_name: str) -> None:
+            self._table = table_name
+
+        def select(self, *args: Any, **kwargs: Any) -> "_QueryStub":
+            return self
+
+        def eq(self, *args: Any, **kwargs: Any) -> "_QueryStub":
+            return self
+
+        def order(self, *args: Any, **kwargs: Any) -> "_QueryStub":
+            return self
+
+        def limit(self, *args: Any, **kwargs: Any) -> "_QueryStub":
+            return self
+
+        def insert(self, payload: dict[str, Any]) -> "_QueryStub":
+            if self._table == "stock_movements":
+                inserted_rows.append(payload)
+            return self
+
+        def execute(self) -> MagicMock:
+            res = MagicMock()
+            res.data = []
+            return res
+
+    mock_sb = MagicMock()
+    mock_sb.table.side_effect = lambda name: _QueryStub(name)
+    repo = BusinessRepository(mock_sb)
+    repo._record_stock_movement(
+        "biz-1",
+        "prod-1",
+        10.0,
+        15.0,
+        unit="pcs",
+        task_id="task-uuid-1",
+        note="Restock test",
+    )
+    assert len(inserted_rows) == 1
+    assert inserted_rows[0]["source"] == "ai_agent"
+    assert inserted_rows[0]["task_id"] == "task-uuid-1"
+    assert inserted_rows[0]["qty_change"] == 5.0
+    assert inserted_rows[0]["movement_type"] == "in"
+
+    app.dependency_overrides.clear()
