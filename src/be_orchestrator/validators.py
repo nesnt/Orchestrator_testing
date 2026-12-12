@@ -219,6 +219,14 @@ def validate_stock_mutations(
                         errors.append(
                             f"Barang {label}: perubahan stok maksimal {MAX_STOCK_QTY:,}.".replace(",", ".")
                         )
+                    elif action == "reduce_stock" and isinstance(matched, dict):
+                        current_qty = float(matched.get("stock_qty") or 0)
+                        unit_txt = str(matched.get("unit") or "pcs").strip() or "pcs"
+                        if d > current_qty:
+                            errors.append(
+                                f"Barang {label}: stok saat ini hanya tersisa {current_qty:g} {unit_txt}, "
+                                f"tidak cukup untuk dikurangi {d:g} {unit_txt}."
+                            )
                 except (TypeError, ValueError):
                     errors.append(f"Barang {label}: jumlah perubahan stok harus berupa angka.")
         elif action == "update_product":

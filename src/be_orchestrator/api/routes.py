@@ -316,13 +316,39 @@ async def download_archive_item(
                 )
         raise HTTPException(status_code=404, detail="Berkas gambar poster tidak ditemukan di server.")
 
-    is_markdown = content_type in ("document", "report")
-    ext = "md" if is_markdown else "txt"
-    media_type = "text/markdown; charset=utf-8" if is_markdown else "text/plain; charset=utf-8"
+    def _strip_inline_md(text_line: str) -> str:
+        text_line = re.sub(r"\*\*([\s\S]+?)\*\*", r"\1", text_line)
+        text_line = re.sub(r"\*([^*\n]+)\*", r"\1", text_line)
+        return re.sub(r"`([^`]+)`", r"\1", text_line)
+
+    cleaned_lines: list[str] = []
+    for raw_line in body.splitlines():
+        trimmed = raw_line.strip()
+        if not trimmed or trimmed == ">":
+            cleaned_lines.append("")
+            continue
+        if trimmed.startswith("# "):
+            heading = _strip_inline_md(trimmed[2:]).upper()
+            cleaned_lines.append(heading)
+            cleaned_lines.append("=" * min(48, max(8, len(heading))))
+        elif re.match(r"^#{2,6}\s+", trimmed):
+            heading = _strip_inline_md(re.sub(r"^#{2,6}\s+", "", trimmed))
+            cleaned_lines.append(f"\n{heading}")
+            cleaned_lines.append("-" * min(40, max(6, len(heading))))
+        elif trimmed in ("---", "***"):
+            cleaned_lines.append("-" * 40)
+        elif trimmed.startswith("> "):
+            cleaned_lines.append(f"  {_strip_inline_md(trimmed[2:])}")
+        elif trimmed.startswith("- ") or trimmed.startswith("* "):
+            cleaned_lines.append(f"• {_strip_inline_md(trimmed[2:])}")
+        else:
+            cleaned_lines.append(_strip_inline_md(raw_line))
+
+    plain_body = re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned_lines)).strip()
     return Response(
-        content=f"{body}\n",
-        media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{slug}.{ext}"'},
+        content=f"{plain_body}\n",
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{slug}.txt"'},
     )
 
 

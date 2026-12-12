@@ -403,11 +403,11 @@ def test_archives_endpoints_f30_f31_f32(tmp_path: Path) -> None:
     assert res_img.json()["total"] == 1
     assert res_img.json()["items"][0]["id"] == "cnt_img_1"
 
-    # F-32: download report as .md attachment & SVG from tmp_path
-    res_dl_md = client.get(f"/api/v1/businesses/{repo.business_id}/archives/cnt_rep_1/download")
-    assert res_dl_md.status_code == 200
-    assert "attachment;" in res_dl_md.headers["content-disposition"]
-    assert res_dl_md.headers["content-disposition"].endswith('.md"')
+    # F-32: download report as clean .txt attachment & image from tmp_path
+    res_dl_txt = client.get(f"/api/v1/businesses/{repo.business_id}/archives/cnt_rep_1/download")
+    assert res_dl_txt.status_code == 200
+    assert "attachment;" in res_dl_txt.headers["content-disposition"]
+    assert res_dl_txt.headers["content-disposition"].endswith('.txt"')
 
     with patch("be_orchestrator.api.routes.ASSETS_DIR", tmp_path):
         res_dl_img = client.get(f"/api/v1/businesses/{repo.business_id}/archives/cnt_img_1/download")

@@ -1045,7 +1045,7 @@ class BusinessRepository:
             if (
                 latest
                 and latest.get("task_id") is None
-                and latest.get("source") in ("manual", "initial", None)
+                and latest.get("source") in ("manual", "initial", "ai_agent", None)
                 and abs(float(latest.get("qty_after") or 0.0) - float(qty_after)) < 1e-4
                 and abs(float(latest.get("qty_change") or 0.0) - qty_change) < 1e-4
             ):

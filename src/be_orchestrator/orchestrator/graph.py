@@ -146,8 +146,21 @@ async def manager_planner_node(
     history_block = state.get("chat_history") or "(Belum ada riwayat percakapan sebelumnya)"
     problems_txt = format_business_problems_text(state.get("business_problems"))
     problems_line = f"\nFokus Prioritas Masalah Usaha:\n{problems_txt}" if problems_txt else ""
+    biz = state.get("business_info") or {}
+    biz_details = [f"Usaha: {biz.get('name') or 'UMKM'}"]
+    if biz.get("city"):
+        biz_details.append(f"Kota/Lokasi: {biz['city']}")
+    if biz.get("address"):
+        biz_details.append(f"Alamat: {biz['address']}")
+    if biz.get("phone"):
+        biz_details.append(f"Telepon: {biz['phone']}")
+    if biz.get("timezone"):
+        biz_details.append(f"Zona Waktu: {biz['timezone']}")
+    if biz.get("description"):
+        biz_details.append(f"Deskripsi Usaha: {biz['description']}")
+    biz_block = "\n".join(biz_details)
     user_prompt = (
-        f"Usaha: {state['business_info'].get('name')}{problems_line}\n"
+        f"{biz_block}{problems_line}\n"
         f"Lampiran Foto Nota: {'ADA (wajib libatkan kasir_agent bila aktif)' if has_image else 'TIDAK ADA'}\n\n"
         f"Riwayat Percakapan Sesi Ini:\n{history_block}\n\n"
         f"Pesan Terbaru User: {state['user_message']}"
