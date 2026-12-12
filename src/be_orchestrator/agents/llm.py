@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import base64
-import html
+import io
+import textwrap
 from pathlib import Path
 from typing import Any, TypeVar
 from uuid import uuid4
@@ -34,17 +34,19 @@ def _require_gemini_key() -> str:
 
 def extract_text_content(content: object) -> str:
     """Menormalisasi output content dari LangChain (str atau list content block) menjadi teks bersih."""
+    if content is None:
+        return ""
     if isinstance(content, str):
-        return content
+        return content.strip()
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
             if isinstance(item, str):
                 parts.append(item)
-            elif isinstance(item, dict) and "text" in item:
+            elif isinstance(item, dict) and "text" in item and item["text"] is not None:
                 parts.append(str(item["text"]))
         return "\n".join(parts).strip()
-    return str(content)
+    return str(content).strip()
 
 
 def _build_single_chat_model(model_name: str, temperature: float) -> ChatGoogleGenerativeAI:
@@ -153,6 +155,111 @@ def extract_receipt_multimodal(
     raise RuntimeError(f"Semua model Gemini sedang sibuk: {last_err}")
 
 
+def _load_poster_font(size: int, *, bold: bool = False):
+    from PIL import ImageFont
+
+    candidates = (
+        ["segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"]
+        if bold
+        else ["segoeui.ttf", "arial.ttf", "DejaVuSans.ttf"]
+    )
+    for name in candidates:
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def _render_poster_png(
+    *,
+    output_path: Path,
+    headline: str,
+    subheadline: str,
+    business_name: str,
+    bg_bytes: bytes | None = None,
+) -> None:
+    """Merender poster promosi 800x800 menjadi file PNG agar siap unggah ke IG/WhatsApp."""
+    from PIL import Image, ImageDraw
+
+    size = 800
+    if bg_bytes:
+        try:
+            src = Image.open(io.BytesIO(bg_bytes)).convert("RGBA")
+            w, h = src.size
+            side = min(w, h)
+            left = (w - side) // 2
+            top = (h - side) // 2
+            canvas = src.crop((left, top, left + side, top + side)).resize(
+                (size, size), Image.Resampling.LANCZOS
+            )
+        except Exception:
+            bg_bytes = None
+
+    if not bg_bytes:
+        canvas = Image.new("RGBA", (size, size), (15, 23, 42, 255))
+        draw_bg = ImageDraw.Draw(canvas)
+        for y in range(size):
+            ratio = y / (size - 1)
+            r = int(17 + (16 - 17) * ratio)
+            g = int(24 + (115 - 24) * ratio * 0.45)
+            b = int(52 + (90 - 52) * ratio * 0.65)
+            draw_bg.line([(0, y), (size, y)], fill=(r, g, b, 255))
+        decor = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        d_decor = ImageDraw.Draw(decor)
+        d_decor.ellipse((490, -40, 860, 330), fill=(16, 185, 129, 36))
+        d_decor.ellipse((-110, 490, 320, 920), fill=(245, 158, 11, 28))
+        canvas = Image.alpha_composite(canvas, decor)
+
+    # Dark bottom gradient overlay for crisp text legibility
+    overlay = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d_ov = ImageDraw.Draw(overlay)
+    for y in range(size):
+        alpha = int(110 * max(0.0, 1.0 - y / 220.0)) if y < 220 else int(225 * max(0.0, (y - 340) / 460.0))
+        d_ov.line([(0, y), (size, y)], fill=(10, 15, 28, min(235, alpha)))
+    canvas = Image.alpha_composite(canvas, overlay)
+
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle(
+        [(40, 40), (size - 40, size - 40)],
+        radius=28,
+        outline=(255, 255, 255, 70),
+        width=2,
+    )
+
+    f_badge = _load_poster_font(22, bold=True)
+    f_head = _load_poster_font(50, bold=True)
+    f_sub = _load_poster_font(26, bold=False)
+    f_cta = _load_poster_font(24, bold=True)
+
+    biz_label = (business_name or "UMKM").strip()[:34].upper()
+    draw.rounded_rectangle(
+        [(68, 68), (min(size - 68, 120 + len(biz_label) * 14), 116)],
+        radius=24,
+        fill=(15, 23, 42, 200),
+        outline=(253, 230, 138, 160),
+        width=2,
+    )
+    draw.text((92, 81), biz_label, font=f_badge, fill=(253, 230, 138, 255))
+
+    head_lines = textwrap.wrap((headline or "Promo Spesial").strip(), width=22)[:3]
+    y_cursor = 430 if len(head_lines) >= 3 else 470
+    for line in head_lines:
+        draw.text((70, y_cursor), line, font=f_head, fill=(255, 255, 255, 255))
+        y_cursor += 58
+
+    sub_lines = textwrap.wrap((subheadline or "").strip(), width=40)[:2]
+    y_cursor += 8
+    for line in sub_lines:
+        draw.text((70, y_cursor), line, font=f_sub, fill=(226, 232, 240, 240))
+        y_cursor += 34
+
+    draw.rounded_rectangle([(70, 666), (344, 728)], radius=31, fill=(253, 224, 71, 255))
+    draw.text((104, 684), "PESAN SEKARANG", font=f_cta, fill=(15, 23, 42, 255))
+
+    canvas.convert("RGB").save(output_path, format="PNG", optimize=True)
+
+
 def generate_poster_asset(
     visual_prompt: str,
     headline: str,
@@ -162,8 +269,8 @@ def generate_poster_asset(
 ) -> dict[str, str]:
     """
     Mencoba generate gambar poster menggunakan Gemini Image model via Google GenAI SDK.
-    Jika model gambar terkena limit kuota/503 saat demo, otomatis fallback dalam <2 detik
-    ke poster SVG berdesain bersih sehingga demo ke juri 100% bebas error.
+    Jika model gambar terkena limit kuota/503 saat demo, otomatis fallback ke render PNG
+    menggunakan Pillow (atau Pollinations AI + Pillow PNG) agar siap unggah ke IG/WhatsApp.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     asset_id = uuid4().hex[:10]
@@ -258,79 +365,39 @@ def generate_poster_asset(
             poll_resp = http_client.get(poll_url)
         ct = poll_resp.headers.get("content-type", "")
         if poll_resp.status_code == 200 and ct.startswith("image/") and len(poll_resp.content) > 1000:
-            ext = "jpg" if "jpeg" in ct else "png"
-            wa_file_name = f"poster_{asset_id}_wa.{ext}"
-            (output_dir / wa_file_name).write_bytes(poll_resp.content)
-            mime_out = "image/jpeg" if "jpeg" in ct else "image/png"
-            b64_img = base64.b64encode(poll_resp.content).decode("ascii")
-            safe_biz = html.escape(business_name[:40])
-            safe_head = html.escape(headline[:44])
-            safe_sub = html.escape(subheadline[:85])
-            poster_svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800" viewBox="0 0 800 800">
-  <defs>
-    <linearGradient id="overlay" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.55"/>
-      <stop offset="35%" stop-color="#0F172A" stop-opacity="0.08"/>
-      <stop offset="65%" stop-color="#0F172A" stop-opacity="0.55"/>
-      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.94"/>
-    </linearGradient>
-    <clipPath id="cardClip">
-      <rect width="800" height="800" rx="32"/>
-    </clipPath>
-  </defs>
-  <g clip-path="url(#cardClip)">
-    <image href="data:{mime_out};base64,{b64_img}" width="800" height="800" preserveAspectRatio="xMidYMid slice"/>
-    <rect width="800" height="800" fill="url(#overlay)"/>
-    <rect x="44" y="44" width="712" height="712" rx="24" fill="none" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="2"/>
-    <rect x="72" y="72" width="290" height="44" rx="22" fill="#0F172A" fill-opacity="0.72" stroke="#FDE68A" stroke-opacity="0.6"/>
-    <text x="217" y="101" text-anchor="middle" fill="#FDE68A" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="700" letter-spacing="2">{safe_biz.upper()}</text>
-    <text x="72" y="558" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="48" font-weight="800">{safe_head}</text>
-    <text x="72" y="612" fill="#E2E8F0" font-family="Segoe UI, Arial, sans-serif" font-size="24" font-weight="500">{safe_sub}</text>
-    <rect x="72" y="652" width="264" height="62" rx="31" fill="#FDE047"/>
-    <text x="204" y="692" text-anchor="middle" fill="#0F172A" font-family="Segoe UI, Arial, sans-serif" font-size="22" font-weight="800">PESAN SEKARANG</text>
-  </g>
-</svg>"""
-            file_name = f"poster_{asset_id}.svg"
+            file_name = f"poster_{asset_id}.png"
             file_path = output_dir / file_name
-            file_path.write_text(poster_svg, encoding="utf-8")
+            _render_poster_png(
+                output_path=file_path,
+                headline=headline,
+                subheadline=subheadline,
+                business_name=business_name,
+                bg_bytes=poll_resp.content,
+            )
             return {
-                "format": "svg",
+                "format": "png",
                 "file_name": file_name,
                 "url": f"/assets/{file_name}",
-                "wa_file_name": wa_file_name,
-                "wa_url": f"/assets/{wa_file_name}",
-                "generator": "pollinations-ai+poster-typography",
+                "wa_file_name": file_name,
+                "wa_url": f"/assets/{file_name}",
+                "generator": "pollinations-ai+pillow-png",
             }
     except Exception:
         pass
 
-    safe_biz = html.escape(business_name[:40])
-    safe_head = html.escape(headline[:48])
-    safe_sub = html.escape(subheadline[:90])
-    svg_content = f"""<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800" viewBox="0 0 800 800">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#1E1B4B"/>
-      <stop offset="55%" stop-color="#BE185D"/>
-      <stop offset="100%" stop-color="#F59E0B"/>
-    </linearGradient>
-  </defs>
-  <rect width="800" height="800" rx="36" fill="url(#bg)"/>
-  <circle cx="680" cy="130" r="180" fill="#FFFFFF" fill-opacity="0.08"/>
-  <circle cx="110" cy="690" r="210" fill="#FFFFFF" fill-opacity="0.06"/>
-  <rect x="60" y="60" width="680" height="680" rx="28" fill="none" stroke="#FFFFFF" stroke-opacity="0.25" stroke-width="2"/>
-  <text x="100" y="140" fill="#FDE68A" font-family="Segoe UI, Arial, sans-serif" font-size="26" font-weight="700" letter-spacing="2">{safe_biz.upper()}</text>
-  <text x="100" y="360" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-size="54" font-weight="800">{safe_head}</text>
-  <text x="100" y="440" fill="#FCE7F3" font-family="Segoe UI, Arial, sans-serif" font-size="28" font-weight="500">{safe_sub}</text>
-  <rect x="100" y="580" width="280" height="72" rx="36" fill="#FDE047"/>
-  <text x="240" y="626" text-anchor="middle" fill="#1E1B4B" font-family="Segoe UI, Arial, sans-serif" font-size="26" font-weight="800">PESAN SEKARANG</text>
-</svg>"""
-    file_name = f"poster_{asset_id}.svg"
+    file_name = f"poster_{asset_id}.png"
     file_path = output_dir / file_name
-    file_path.write_text(svg_content, encoding="utf-8")
+    _render_poster_png(
+        output_path=file_path,
+        headline=headline,
+        subheadline=subheadline,
+        business_name=business_name,
+    )
     return {
-        "format": "svg",
+        "format": "png",
         "file_name": file_name,
         "url": f"/assets/{file_name}",
-        "generator": "svg-fallback-studio",
+        "wa_file_name": file_name,
+        "wa_url": f"/assets/{file_name}",
+        "generator": "pillow-png-fallback",
     }

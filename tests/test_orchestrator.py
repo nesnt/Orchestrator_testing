@@ -23,10 +23,11 @@ from be_orchestrator.schemas import (
 
 
 class FakeBusinessRepo:
-    def __init__(self, autonomy_mode: str = "ask_first") -> None:
+    def __init__(self, autonomy_mode: str = "ask_first", tone: str = "friendly") -> None:
         self.business_id = "dda7f77a-e926-47a8-ae30-18de86412633"
         self.authenticated_user_id: str | None = None
         self.autonomy_mode = autonomy_mode
+        self.tone = tone
         self.tasks: dict[str, dict[str, Any]] = {}
         self.live_statuses: dict[int, dict[str, Any]] = {}
         self.transactions: list[dict[str, Any]] = []
@@ -92,7 +93,7 @@ class FakeBusinessRepo:
         ]
         return {
             "business": {"id": business_id, "name": "Toko Demo 3UMKM"},
-            "preferences": {"autonomy_mode": self.autonomy_mode, "tone": "friendly"},
+            "preferences": {"autonomy_mode": self.autonomy_mode, "tone": self.tone},
             "agents": agents,
             "active_agents": agents,
         }
@@ -1181,5 +1182,132 @@ def test_gudang_ai_estimated_values_require_approval_even_in_allow_all() -> None
         assert approve_res.status_code == 200
         assert len(fake_repo.products) == initial_product_count + 1
         assert any(p["name"] == "Croissant Keju" for p in fake_repo.products)
+
+    app.dependency_overrides.clear()
+
+
+def test_tone_preference_propagated_to_planner_and_synthesizer() -> None:
+    from be_orchestrator.agents.specialists import describe_agent_tone
+
+    fake_repo = FakeBusinessRepo(tone="formal")
+    app.dependency_overrides[get_repo] = lambda: fake_repo
+
+    captured_planner_prompts: list[str] = []
+    captured_synth_prompts: list[str] = []
+
+    fake_plan = ExecutionPlan(
+        goal_summary="Cek stok gudang",
+        steps=[
+            PlannedStep(
+                step_number=1,
+                agent_code="gudang_agent",
+                task_title="Cek stok",
+                instruction="Cek stok produk saat ini",
+                reason="Permintaan pengecekan stok",
+            )
+        ],
+    )
+    fake_gudang = GudangOutput(
+        intent="info_only",
+        summary="Stok Kopi Susu Gula Aren saat ini 48 botol.",
+        mutations=[],
+    )
+
+    def fake_structured_factory(schema_cls: Any, temperature: float = 0.1) -> Any:
+        mock_runner = MagicMock()
+        if schema_cls is ExecutionPlan:
+            async def _capture_plan(messages: Any) -> Any:
+                captured_planner_prompts.append(str(messages[0].content))
+                return fake_plan
+
+            mock_runner.ainvoke = AsyncMock(side_effect=_capture_plan)
+        elif schema_cls is GudangOutput:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_gudang)
+        return mock_runner
+
+    class FakeChatLLM:
+        async def ainvoke(self, messages: Any) -> Any:
+            captured_synth_prompts.append(str(messages[0].content))
+            resp = MagicMock()
+            resp.content = "Berikut laporan stok saat ini: Kopi Susu Gula Aren berjumlah 48 botol."
+            return resp
+
+    client = TestClient(app)
+    with (
+        patch("be_orchestrator.orchestrator.graph.get_chat_model", return_value=FakeChatLLM()),
+        patch("be_orchestrator.orchestrator.graph.get_structured_chat_model", side_effect=fake_structured_factory),
+        patch("be_orchestrator.agents.specialists.get_structured_chat_model", side_effect=fake_structured_factory),
+    ):
+        res = client.post(
+            "/api/v1/orchestrate",
+            json={"business_id": fake_repo.business_id, "message": "cek stok kopi"},
+        )
+        assert res.status_code == 200
+
+    formal_guidance = describe_agent_tone("formal")
+    assert captured_planner_prompts and formal_guidance in captured_planner_prompts[0]
+    assert captured_synth_prompts and formal_guidance in captured_synth_prompts[0]
+    assert "dan ramah" not in captured_synth_prompts[0]
+
+    app.dependency_overrides.clear()
+
+
+def test_empty_or_none_synthesizer_reply_returns_safe_fallback() -> None:
+    from be_orchestrator.agents.llm import extract_text_content
+
+    assert extract_text_content(None) == ""
+    assert extract_text_content("   ") == ""
+    assert extract_text_content([{"text": "Halo"}, {"text": None}]) == "Halo"
+
+    fake_repo = FakeBusinessRepo()
+    app.dependency_overrides[get_repo] = lambda: fake_repo
+
+    fake_plan = ExecutionPlan(
+        goal_summary="Cek stok gudang",
+        steps=[
+            PlannedStep(
+                step_number=1,
+                agent_code="gudang_agent",
+                task_title="Cek stok",
+                instruction="Cek stok",
+                reason="Permintaan stok",
+            )
+        ],
+    )
+    fake_gudang = GudangOutput(
+        intent="info_only",
+        summary="Stok Kopi Susu 48 botol.",
+        mutations=[],
+    )
+
+    def fake_structured_factory(schema_cls: Any, temperature: float = 0.1) -> Any:
+        mock_runner = MagicMock()
+        if schema_cls is ExecutionPlan:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_plan)
+        elif schema_cls is GudangOutput:
+            mock_runner.ainvoke = AsyncMock(return_value=fake_gudang)
+        return mock_runner
+
+    class EmptyChatLLM:
+        async def ainvoke(self, messages: Any) -> Any:
+            resp = MagicMock()
+            resp.content = None
+            return resp
+
+    client = TestClient(app)
+    with (
+        patch("be_orchestrator.orchestrator.graph.get_chat_model", return_value=EmptyChatLLM()),
+        patch("be_orchestrator.orchestrator.graph.get_structured_chat_model", side_effect=fake_structured_factory),
+        patch("be_orchestrator.agents.specialists.get_structured_chat_model", side_effect=fake_structured_factory),
+    ):
+        res = client.post(
+            "/api/v1/orchestrate",
+            json={"business_id": fake_repo.business_id, "message": "cek stok"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["final_reply"] != ""
+        assert body["final_reply"] != "None"
+        assert "Stok Kopi Susu 48 botol." in body["final_reply"]
 
     app.dependency_overrides.clear()

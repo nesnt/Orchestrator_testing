@@ -315,6 +315,13 @@ def test_settings_endpoints_f39_f40_f41_f43() -> None:
     assert res_pref.status_code == 200
     assert res_pref.json()["preferences"]["work_end"] == "21:00"
 
+    # Reject inverted work hours (work_start >= work_end)
+    res_bad_hours = client.patch(
+        f"/api/v1/businesses/{repo.business_id}/preferences",
+        json={"work_start": "18:00", "work_end": "02:00"},
+    )
+    assert res_bad_hours.status_code == 422
+
     # F-39 / F-42: centralized WA bot connect, test, disconnect
     with patch("be_orchestrator.integrations.whatsapp.get_settings") as mock_wa_settings:
         mock_wa_settings.return_value.wa_api_token = ""
@@ -324,7 +331,8 @@ def test_settings_endpoints_f39_f40_f41_f43() -> None:
             json={"phone_number": "081234567890", "provider": "fonnte"},
         )
         assert res_wa.status_code == 200
-        assert res_wa.json()["connection"]["status"] == "connected"
+        assert res_wa.json()["connection"]["status"] == "pending"
+        assert res_wa.json()["delivery"]["simulated"] is True
 
         res_test = client.post(
             f"/api/v1/businesses/{repo.business_id}/whatsapp/test",

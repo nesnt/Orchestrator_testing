@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import logging
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from supabase import Client, create_client
 
@@ -415,6 +416,8 @@ class BusinessRepository:
         clean_codes = [c.strip() for c in problem_codes if c and c.strip()]
         if not clean_codes:
             raise ValueError("Pilih minimal satu prioritas masalah utama usaha.")
+        if "other" in clean_codes and not (other_note or "").strip():
+            raise ValueError("Jelaskan masalah lainnya terlebih dahulu pada kolom catatan.")
 
         opts_res = (
             self.db.table("problem_options")
@@ -453,12 +456,19 @@ class BusinessRepository:
             .order("sort_order")
             .execute()
         )
+        settings = get_settings()
+        akuntan_meta = next(
+            (a for a in ctx.get("agents", []) if a.get("code") == "akuntan_agent"),
+            None,
+        )
         return {
             "business_id": business_id,
             "timezone": ctx["business"].get("timezone") or "Asia/Jakarta",
             "preferences": ctx["preferences"],
             "report_schedule": ctx["report_schedule"],
             "whatsapp_connection": ctx["whatsapp_connection"],
+            "wa_configured": bool((settings.wa_api_token or "").strip()),
+            "akuntan_active": bool(akuntan_meta.get("is_active", True)) if akuntan_meta else True,
             "problems": ctx["problems"],
             "problem_options": opts_res.data or [],
         }
@@ -1487,6 +1497,57 @@ class BusinessRepository:
                 )
         return updated
 
+    def upload_poster_to_storage(
+        self,
+        business_id: str,
+        file_path: Path,
+        mime_type: str = "image/png",
+        bucket_name: str = "archives",
+    ) -> dict[str, Any] | None:
+        """Unggah poster ke Supabase Storage & catat di tabel `files`."""
+        if not file_path.is_file():
+            return None
+        raw_bytes = file_path.read_bytes()
+        storage_path = f"{business_id}/{file_path.name}"
+        try:
+            storage = self.db.storage
+            try:
+                storage.get_bucket(bucket_name)
+            except Exception:
+                try:
+                    storage.create_bucket(bucket_name, options={"public": True})
+                except Exception:
+                    pass
+
+            storage.from_(bucket_name).upload(
+                storage_path,
+                raw_bytes,
+                file_options={"content-type": mime_type, "upsert": "true"},
+            )
+            public_url = storage.from_(bucket_name).get_public_url(storage_path)
+            file_res = (
+                self.db.table("files")
+                .insert(
+                    {
+                        "business_id": business_id,
+                        "storage_path": storage_path,
+                        "mime_type": mime_type,
+                        "original_name": file_path.name,
+                        "size_bytes": len(raw_bytes),
+                    }
+                )
+                .execute()
+            )
+            file_id = file_res.data[0]["id"] if file_res.data else None
+            return {
+                "file_id": file_id,
+                "public_url": public_url,
+                "storage_path": storage_path,
+            }
+        except Exception as exc:
+            logger.warning("Gagal unggah poster ke Supabase Storage (%s): %s", storage_path, exc)
+            return None
+
     def save_generated_content(
         self,
         business_id: str,
@@ -1495,19 +1556,21 @@ class BusinessRepository:
         content_type: str,
         title: str,
         body: str,
+        file_id: str | None = None,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "business_id": business_id,
+            "agent_id": agent_id,
+            "task_id": task_id,
+            "type": content_type,
+            "title": title,
+            "body": body,
+        }
+        if file_id:
+            payload["file_id"] = file_id
         res = (
             self.db.table("generated_content")
-            .insert(
-                {
-                    "business_id": business_id,
-                    "agent_id": agent_id,
-                    "task_id": task_id,
-                    "type": content_type,
-                    "title": title,
-                    "body": body,
-                }
-            )
+            .insert(payload)
             .execute()
         )
         return res.data[0]
@@ -1569,9 +1632,26 @@ class BusinessRepository:
         if content_type and content_type != "all":
             query = query.eq("type", content_type)
         if specific_date:
-            query = query.gte("created_at", f"{specific_date}T00:00:00Z").lte(
-                "created_at", f"{specific_date}T23:59:59Z"
+            biz_res = (
+                self.db.table("businesses")
+                .select("timezone")
+                .eq("id", business_id)
+                .limit(1)
+                .execute()
             )
+            tz_name = (
+                (biz_res.data[0].get("timezone") if biz_res.data else None)
+                or "Asia/Jakarta"
+            )
+            try:
+                tz = ZoneInfo(tz_name)
+            except ZoneInfoNotFoundError:
+                tz = timezone(timedelta(hours=7))
+            local_start = datetime.fromisoformat(f"{specific_date}T00:00:00").replace(tzinfo=tz)
+            local_end = local_start + timedelta(days=1) - timedelta(microseconds=1)
+            start_utc = local_start.astimezone(timezone.utc).isoformat()
+            end_utc = local_end.astimezone(timezone.utc).isoformat()
+            query = query.gte("created_at", start_utc).lte("created_at", end_utc)
         else:
             if date_from:
                 query = query.gte("created_at", date_from)
@@ -1630,6 +1710,19 @@ class BusinessRepository:
         )
 
         asset_deleted = False
+        file_meta = item.get("file") if isinstance(item.get("file"), dict) else None
+        if file_meta and file_meta.get("storage_path"):
+            try:
+                self.db.storage.from_("archives").remove([str(file_meta["storage_path"])])
+                asset_deleted = True
+            except Exception as exc:
+                logger.warning("Gagal menghapus objek Storage arsip: %s", exc)
+        if item.get("file_id"):
+            try:
+                self.db.table("files").delete().eq("id", item["file_id"]).eq("business_id", business_id).execute()
+            except Exception as exc:
+                logger.warning("Gagal menghapus metadata tabel files: %s", exc)
+
         body = (item.get("body") or "").strip()
         if item.get("type") == "image" and body.startswith("/assets/"):
             rel_name = body[len("/assets/") :].split("?")[0].strip()
@@ -1639,6 +1732,12 @@ class BusinessRepository:
                 if target_path.parent == base_dir and target_path.is_file():
                     target_path.unlink(missing_ok=True)
                     asset_deleted = True
+                # Bersihkan pasangan *_wa.* bila ada
+                stem = Path(rel_name).stem
+                for wa_ext in ("jpg", "jpeg", "png"):
+                    wa_path = (assets_dir / f"{stem}_wa.{wa_ext}").resolve()
+                    if wa_path.parent == base_dir and wa_path.is_file():
+                        wa_path.unlink(missing_ok=True)
 
         return {
             "deleted_id": content_id,

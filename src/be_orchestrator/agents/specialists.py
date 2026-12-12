@@ -78,9 +78,21 @@ async def _fail_agent_task(
         pass
 
 TONE_GUIDANCE: dict[str, str] = {
-    "friendly": "ramah, hangat, sopan, dan mudah dipahami",
-    "casual": "santai, akrab, dan ringan seperti rekan kerja harian",
-    "formal": "profesional, ringkas, sopan, dan baku",
+    "friendly": (
+        "ramah, hangat, sopan, dan suportif; gunakan sapaan 'Anda' atau 'Kak' "
+        "secara konsisten, bahasa Indonesia sehari-hari yang positif, tanpa slang kasar, "
+        "dan boleh memakai maksimal 1 emoji relevan bila sesuai"
+    ),
+    "casual": (
+        "santai, akrab, dan ringan seperti rekan kerja harian; gunakan sapaan "
+        "'aku'/'kamu' atau gaya ngobrol santai (misalnya 'nih', 'yuk', 'sip', 'oke'), "
+        "dan hindari kalimat kaku atau birokratis"
+    ),
+    "formal": (
+        "profesional, ringkas, sopan, dan baku sesuai EYD; wajib gunakan sapaan "
+        "'Saya' dan 'Anda', hindari kata santai atau slang ('aku', 'kamu', 'nih', "
+        "'dong', 'yuk', 'banget', 'kak'), dan dilarang memakai emoji"
+    ),
 }
 
 INDONESIA_TZ_OFFSETS: dict[str, int] = {
@@ -1363,6 +1375,25 @@ async def run_copywriter_agent(
             ASSETS_DIR,
         )
 
+        local_poster_path = ASSETS_DIR / poster_asset["file_name"]
+        poster_mime = "image/jpeg" if poster_asset.get("format") == "jpg" else "image/png"
+        uploaded = await asyncio.to_thread(
+            repo.upload_poster_to_storage,
+            business_id,
+            local_poster_path,
+            poster_mime,
+        )
+        poster_url = (
+            uploaded["public_url"]
+            if uploaded and uploaded.get("public_url")
+            else poster_asset["url"]
+        )
+        poster_file_id = uploaded.get("file_id") if uploaded else None
+        if uploaded and uploaded.get("public_url"):
+            poster_asset["url"] = poster_url
+            poster_asset["wa_url"] = poster_url
+            poster_asset["storage_path"] = uploaded.get("storage_path", "")
+
         caption_saved = await asyncio.to_thread(
             repo.save_generated_content,
             business_id,
@@ -1379,7 +1410,8 @@ async def run_copywriter_agent(
             task_id,
             "image",
             f"Poster: {copy_out.poster_headline}",
-            poster_asset["url"],
+            poster_url,
+            poster_file_id,
         )
 
         out_dict = {

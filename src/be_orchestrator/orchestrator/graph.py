@@ -110,9 +110,13 @@ async def manager_planner_node(
         for code, meta in active_agents.items()
     )
 
+    tone = state["preferences"].get("tone", "friendly")
     planner_llm = get_structured_chat_model(ExecutionPlan, temperature=0.1)
     system_prompt = (
         "Kamu adalah **Manager Orchestrator** untuk ekosistem kerja AI Agent UMKM.\n"
+        f"GAYA BAHASA AKTIF ({tone}): {describe_agent_tone(tone)}. "
+        "Jika menulis `direct_reply_if_no_agent`, WAJIB ikuti gaya bahasa aktif ini secara ketat "
+        "meskipun riwayat percakapan sebelumnya memakai gaya berbeda.\n"
         "Tugasmu adalah memecah perintah pemilik bisnis menjadi urutan kerja (0 s/d 5 langkah) "
         "dan mendelegasikannya HANYA kepada agent yang sedang AKTIF di bawah ini:\n\n"
         f"{catalog_desc}\n\n"
@@ -120,7 +124,7 @@ async def manager_planner_node(
         "0. OBROLAN RINGAN / SAPAAN / CURHAT UMUM: Jika user hanya menyapa, bertanya kemampuan asisten, "
         "atau mengajak ngobrol/curhat umum yang BELUM meminta cek data, pencatatan, atau analisis angka "
         "(misal: 'halo', 'aku mau curhat tentang bisnis bisa tidak?', 'kamu bisa apa saja?'), "
-        "KOSONGKAN `steps=[]` dan tulis jawaban hangat serta natural langsung di `direct_reply_if_no_agent` "
+        "KOSONGKAN `steps=[]` dan tulis jawaban yang natural sesuai GAYA BAHASA AKTIF langsung di `direct_reply_if_no_agent` "
         "tanpa memanggil agent spesialis maupun menyimpan laporan apa pun.\n"
         "1. SELALU baca `Riwayat Percakapan Sesi Ini` terlebih dahulu! Jika pesan user adalah lanjutan/jawaban "
         "dari pertanyaan agen sebelumnya (misalnya user menyebut nama produk setelah ditanya agen Gudang, "
@@ -434,7 +438,7 @@ async def synthesizer_node(
     tone = state["preferences"].get("tone", "friendly")
 
     if not results:
-        reply = state.get("direct_reply") or (
+        reply = (state.get("direct_reply") or "").strip() or (
             "Halo! Saya Manager AI bisnis Anda. Silakan berikan instruksi seperti catat transaksi, "
             "cek stok gudang, buat laporan keuangan, analisis penjualan, atau buat materi promosi."
         )
@@ -463,7 +467,8 @@ async def synthesizer_node(
                         "- JANGAN mengarang angka atau mengklaim produk/transaksi berhasil ditambah jika tidak tercantum di `execution_result` / `Ringkasan`.\n"
                         "- ATURAN PENULISAN NATURAL: DILARANG keras menulis nama kode internal (seperti `analis_agent`, `gudang_agent`, `kasir_agent`, `penjadwal_agent`), "
                         "nama fungsi/aksi (seperti `create_product`, `update_product`, `delete_product`), status kode (`completed`, `awaiting_approval`, `needs_clarification`), "
-                        "atau path file (`/assets/...`) di dalam balasan. Gunakan bahasa Indonesia yang natural dan ramah untuk pelaku UMKM.\n"
+                        "atau path file (`/assets/...`) di dalam balasan. Gunakan bahasa Indonesia yang natural sesuai gaya bahasa yang diminta.\n"
+                        f"- GAYA BAHASA AKTIF ({tone}): Wajib patuhi gaya bahasa '{describe_agent_tone(tone)}' secara konsisten meskipun `Riwayat Percakapan Sebelumnya` memakai gaya lain.\n"
                         "- FORMAT RUPIAH: Selalu format nominal uang dengan pemisah ribuan titik ala Indonesia, contoh `Rp 102.000` atau `Rp 6.727.000` (bukan koma).\n"
                         "- KONTINUITAS CHAT: Jika `Riwayat Percakapan Sebelumnya` sudah ada, JANGAN menyapa ulang dari awal (seperti 'Halo Kak! Senang banget menyapa lagi...'). Langsung lanjutkan jawaban secara natural sesuai konteks."
                     )
@@ -478,6 +483,17 @@ async def synthesizer_node(
             ]
         )
         reply = extract_text_content(resp.content)
+        if not reply:
+            fallback_lines = [
+                f"- {r.get('agent_name') or r.get('agent_code', 'Agen')}: {r.get('summary')}"
+                for r in results
+                if r.get("summary")
+            ]
+            reply = (
+                "\n".join(fallback_lines)
+                if fallback_lines
+                else "Perintah selesai diproses, namun sistem tidak menerima ringkasan teks dari AI. Silakan cek detail langkah atau kirim ulang instruksi Anda."
+            )
 
     # Simpan balasan terpadu ke chat_messages
     last_agent_id = None

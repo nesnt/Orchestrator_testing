@@ -76,6 +76,15 @@ async def generate_and_archive_daily_report(
     tone = str(prefs.get("tone") or "friendly")
     problems = ctx.get("problems") or []
 
+    akuntan_meta = next(
+        (a for a in ctx.get("agents", []) if a.get("code") == "akuntan_agent"),
+        None,
+    )
+    if akuntan_meta and not akuntan_meta.get("is_active", True):
+        raise ValueError(
+            "Agen Akuntan sedang dinonaktifkan. Aktifkan Agen Akuntan di Katalog Agent untuk membuat laporan harian."
+        )
+
     local_today = datetime.now(resolve_business_tz(tz_name)).date().isoformat()
     effective_date = date_label or local_today
 
@@ -143,10 +152,6 @@ async def generate_and_archive_daily_report(
             problems=problems,
         )
 
-    akuntan_meta = next(
-        (a for a in ctx.get("agents", []) if a.get("code") == "akuntan_agent"),
-        None,
-    )
     akuntan_id = akuntan_meta["id"] if akuntan_meta else None
 
     title = f"Laporan Harian Otomatis ({effective_date})"
@@ -237,10 +242,14 @@ async def process_due_daily_reports(repo: BusinessRepository) -> list[dict[str, 
         if already_sent:
             continue
 
-        result = await generate_and_archive_daily_report(
-            biz_id, repo, date_label=local_date
-        )
-        triggered.append(result)
+        try:
+            result = await generate_and_archive_daily_report(
+                biz_id, repo, date_label=local_date
+            )
+            triggered.append(result)
+        except ValueError as exc:
+            logger.info("Melewati jadwal laporan harian bisnis %s: %s", biz_id, exc)
+            continue
 
     return triggered
 

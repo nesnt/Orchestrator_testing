@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 # ============================================================================
@@ -339,11 +340,28 @@ class ToggleAgentRequest(BaseModel):
     is_active: bool
 
 
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
 class UpdatePreferencesRequest(BaseModel):
     autonomy_mode: Literal["ask_first", "allow_all"] | None = None
     tone: Literal["casual", "formal", "friendly"] | None = None
     work_start: str | None = None
     work_end: str | None = None
+
+    @model_validator(mode="after")
+    def validate_work_hours(self) -> "UpdatePreferencesRequest":
+        ws = self.work_start[:5] if self.work_start else None
+        we = self.work_end[:5] if self.work_end else None
+        if ws is not None and not _HHMM_RE.match(ws):
+            raise ValueError("Format jam mulai operasional harus HH:MM (contoh 08:00).")
+        if we is not None and not _HHMM_RE.match(we):
+            raise ValueError("Format jam selesai operasional harus HH:MM (contoh 17:00).")
+        if ws is not None and we is not None and ws >= we:
+            raise ValueError("Jam mulai operasional harus lebih awal dari jam selesai.")
+        self.work_start = ws
+        self.work_end = we
+        return self
 
 
 class TaskDecisionRequest(BaseModel):

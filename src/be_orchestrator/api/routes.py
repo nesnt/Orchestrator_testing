@@ -62,7 +62,9 @@ async def get_business_context(
         resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
         return await asyncio.to_thread(repo.get_business_context, resolved_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.patch(
@@ -95,7 +97,9 @@ async def toggle_agent(
         )
         return updated
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.get(
@@ -110,7 +114,9 @@ async def get_business_settings(
         resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
         return await asyncio.to_thread(repo.get_settings_bundle, resolved_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.patch(
@@ -165,7 +171,9 @@ async def run_daily_report_now(
         resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
         return await generate_and_archive_daily_report(resolved_id, repo)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.put(
@@ -226,7 +234,9 @@ async def list_archives(
         )
         return {"business_id": resolved_id, **data}
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.get(
@@ -242,7 +252,9 @@ async def get_archive_item(
         resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
         return await asyncio.to_thread(repo.get_generated_content_item, resolved_id, content_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.get(
@@ -258,12 +270,32 @@ async def download_archive_item(
         resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
         item = await asyncio.to_thread(repo.get_generated_content_item, resolved_id, content_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
     raw_title = (item.get("title") or item.get("type") or "arsip-ai").strip().lower()
     slug = re.sub(r"[^a-z0-9]+", "-", raw_title).strip("-")[:48] or "arsip-ai"
     content_type = item.get("type")
     body = (item.get("body") or "").strip()
+
+    if content_type == "image" and body.startswith("http"):
+        import httpx
+
+        try:
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                resp = await client.get(body)
+            if resp.status_code == 200:
+                ct = resp.headers.get("content-type", "image/png").split(";")[0].strip()
+                ext = ".jpg" if "jpeg" in ct else ".png"
+                return Response(
+                    content=resp.content,
+                    media_type=ct,
+                    headers={"Content-Disposition": f'attachment; filename="{slug}{ext}"'},
+                )
+        except Exception:
+            pass
+        raise HTTPException(status_code=404, detail="Berkas gambar poster tidak dapat diunduh dari storage.")
 
     if content_type == "image" and body.startswith("/assets/"):
         rel_name = body[len("/assets/") :].split("?")[0].strip()
@@ -309,7 +341,9 @@ async def delete_archive_item(
             repo.delete_generated_content, resolved_id, content_id, ASSETS_DIR
         )
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.post(
@@ -335,7 +369,9 @@ async def orchestrate_json(
     except LLMConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.post(
@@ -373,7 +409,9 @@ async def orchestrate_multipart(
     except LLMConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
 @router.get(
@@ -531,7 +569,9 @@ async def get_whatsapp_status(
     try:
         resolved_id = await asyncio.to_thread(repo.resolve_business_id, business_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+        msg = str(exc)
+        status_code = 400 if "dinonaktifkan" in msg.lower() else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
     conn = await asyncio.to_thread(repo.get_whatsapp_connection, resolved_id)
     settings = get_settings()
     return {
@@ -539,6 +579,7 @@ async def get_whatsapp_status(
         "connection": conn,
         "bot_number": settings.wa_bot_number or None,
         "provider": settings.wa_provider,
+        "wa_configured": bool((settings.wa_api_token or "").strip()),
     }
 
 
@@ -578,7 +619,13 @@ async def connect_whatsapp_bot(
         )
         delivery = await send_wa_text(normalized_phone, greeting)
 
-        final_status = "connected" if (delivery.get("sent") or delivery.get("simulated")) else "error"
+        wa_configured = bool((settings.wa_api_token or "").strip())
+        if delivery.get("sent"):
+            final_status = "connected"
+        elif delivery.get("simulated"):
+            final_status = "pending"
+        else:
+            final_status = "error"
         conn = await asyncio.to_thread(
             repo.upsert_whatsapp_connection,
             resolved_id,
@@ -590,6 +637,7 @@ async def connect_whatsapp_bot(
             "business_id": resolved_id,
             "connection": conn,
             "delivery": delivery,
+            "wa_configured": wa_configured,
         }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
