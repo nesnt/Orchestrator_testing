@@ -233,7 +233,7 @@ def test_5_4_unknown_number_cannot_give_commands() -> None:
     assert repo.tasks == {}
     assert repo.transactions == []
     assert send.await_count == 1
-    assert "belum terhubung" in send.await_args.args[1].lower()
+    assert "khusus untuk pemilik bisnis" in send.await_args.args[1].lower()
 
     app.dependency_overrides.clear()
 
@@ -375,13 +375,6 @@ def test_6_4a_wa_ai_failure_returns_friendly_message() -> None:
     app.dependency_overrides.clear()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "API web membalas 500 'Internal Server Error' tanpa pesan ramah berbahasa Indonesia. "
-        "Pesan ramah hanya muncul di frontend (toast)."
-    ),
-)
 def test_6_4b_web_ai_failure_returns_friendly_message() -> None:
     repo = FakeBusinessRepo()
     app.dependency_overrides[get_repo] = lambda: repo

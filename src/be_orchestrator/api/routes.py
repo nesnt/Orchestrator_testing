@@ -346,6 +346,25 @@ async def delete_archive_item(
         raise HTTPException(status_code=status_code, detail=msg) from exc
 
 
+def _friendly_ai_http_error(exc: Exception) -> HTTPException:
+    """Ubah error teknis orkestrasi menjadi pesan HTTP yang aman dan mudah dipahami pengguna."""
+    raw = str(exc).lower()
+    if any(k in raw for k in ("timeout", "timed out", "deadline")):
+        return HTTPException(
+            status_code=504,
+            detail="Maaf, asisten AI membutuhkan waktu terlalu lama untuk merespons. Silakan coba kirim ulang pesan Anda.",
+        )
+    if any(k in raw for k in ("429", "quota", "resource_exhausted", "rate limit")):
+        return HTTPException(
+            status_code=503,
+            detail="Asisten AI sedang sibuk melayani banyak permintaan. Mohon tunggu sebentar lalu coba lagi.",
+        )
+    return HTTPException(
+        status_code=500,
+        detail="Maaf, terjadi kendala sementara saat memproses perintah Anda. Silakan coba lagi.",
+    )
+
+
 @router.post(
     "/orchestrate",
     response_model=OrchestrateResponse,
@@ -367,11 +386,16 @@ async def orchestrate_json(
             receipt_mime_type=req.receipt_mime_type,
         )
     except LLMConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503,
+            detail="Layanan asisten AI sedang tidak tersedia sementara. Silakan coba lagi beberapa saat.",
+        ) from exc
     except ValueError as exc:
         msg = str(exc)
         status_code = 400 if "dinonaktifkan" in msg.lower() else 404
         raise HTTPException(status_code=status_code, detail=msg) from exc
+    except Exception as exc:
+        raise _friendly_ai_http_error(exc) from exc
 
 
 @router.post(
@@ -407,11 +431,16 @@ async def orchestrate_multipart(
             receipt_mime_type=mime_type,
         )
     except LLMConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=503,
+            detail="Layanan asisten AI sedang tidak tersedia sementara. Silakan coba lagi beberapa saat.",
+        ) from exc
     except ValueError as exc:
         msg = str(exc)
         status_code = 400 if "dinonaktifkan" in msg.lower() else 404
         raise HTTPException(status_code=status_code, detail=msg) from exc
+    except Exception as exc:
+        raise _friendly_ai_http_error(exc) from exc
 
 
 @router.get(
@@ -694,8 +723,8 @@ async def process_incoming_whatsapp_message(
     if not match:
         await send_wa_text(
             sender_phone,
-            "Nomor WhatsApp ini belum terhubung ke bisnis mana pun. "
-            "Silakan daftarkan nomor Anda di menu *Settings → Bot WhatsApp* pada dashboard web terlebih dahulu.",
+            "Maaf, layanan WhatsApp ini khusus untuk pemilik bisnis yang terdaftar. "
+            "Jika Anda pemilik bisnis, silakan hubungkan nomor Anda di menu *Settings → Bot WhatsApp* pada dashboard web.",
         )
         return
 

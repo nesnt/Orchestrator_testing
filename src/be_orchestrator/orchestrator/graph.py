@@ -624,13 +624,19 @@ async def run_orchestration(
             },
         )
     except Exception as exc:
+        raw_err = str(exc).lower()
+        friendly_ws_msg = (
+            "Maaf, asisten AI membutuhkan waktu terlalu lama untuk merespons. Silakan coba lagi."
+            if any(k in raw_err for k in ("timeout", "timed out", "deadline"))
+            else "Maaf, pemrosesan pesan terhenti karena kendala sementara. Silakan kirim ulang pesan Anda."
+        )
         await event_bus.emit(
             Event3D(
                 run_id=run_id,
                 business_id=business_id,
                 type="run.failed",
                 state="error",
-                message=f"Eksekusi terhenti: {exc}",
+                message=friendly_ws_msg,
             )
         )
         raise
