@@ -787,6 +787,8 @@ async def run_gudang_agent(
                         "`min_stock` bila disebut user atau `null`, `price` harga jual Rp bila disebut user atau `null`, "
                         "`cost_price` harga modal/HPP bila disebut, `unit` seperti pcs/cup/porsi/bungkus/botol/gram/kg/liter/ml). "
                         "PENTING: JANGAN mengarang atau mengisi angka default sendiri jika user tidak menyebutkan harga atau jumlah stok—biarkan `null`! "
+                        "TETAP pilih `intent='direct_mutation'` dan isi `mutations` dengan `product_name` serta `null` untuk field yang belum disebut—"
+                        "JANGAN pindah ke `intent='info_only'` hanya karena data belum lengkap, karena sistem akan otomatis memunculkan formulir klarifikasi ke user. "
                         "Namun jika user SECARA EKSPLISIT meminta kamu memperkirakan/menghitung sendiri angkanya "
                         "(misalnya 'sesuai perhitungan kamu', 'perkirakan saja', 'terserah kamu'), set `uses_estimated_values=True` "
                         "dan isi usulan angka yang wajar pada `mutations` (sistem akan meminta konfirmasi Setuju/Tolak pemilik sebelum menyimpan).\n"
@@ -801,7 +803,7 @@ async def run_gudang_agent(
                         "Namun jika ada >1 produk dan tidak jelas produk mana yang dimaksud, pilih `intent='info_only'` dan tanyakan nama produknya di `summary`.\n"
                         "2. `audit_po`: Gunakan HANYA jika user meminta mengecek/mengaudit stok menipis atau membuat draf PO pesanan ke supplier. "
                         "Periksa produk dengan [STOK MENIPIS!] atau stok 0, isi `needs_restock=True`, `restock_items`, dan `supplier_message_draft`.\n"
-                        "3. `info_only`: Gunakan jika user hanya bertanya daftar/jumlah stok tanpa mengubah data."
+                        "3. `info_only`: Gunakan HANYA jika user bertanya daftar/jumlah stok tanpa bermaksud mengubah data (atau saat nama produk tidak disebut sama sekali pada tambah/kurang stok dan produk > 1)."
                     )
                 ),
                 HumanMessage(

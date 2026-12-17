@@ -187,7 +187,8 @@ class StockMutationItem(BaseModel):
 class GudangOutput(BaseModel):
     intent: Literal["direct_mutation", "audit_po", "info_only"] = Field(
         description=(
-            "direct_mutation: user memerintahkan tambah menu/produk baru, tambah/kurangi/ubah stok, ubah harga, atau hapus produk; "
+            "direct_mutation: user memerintahkan tambah menu/produk baru, tambah/kurangi/ubah stok, ubah harga, atau hapus produk "
+            "(WAJIB pilih ini meskipun detail harga/stok/satuan belum lengkap); "
             "audit_po: user meminta cek/audit stok menipis atau menyiapkan draf PO pemesanan ke supplier; "
             "info_only: user hanya bertanya info stok (atau perintah ambigu tanpa nama produk saat produk > 1)"
         )
